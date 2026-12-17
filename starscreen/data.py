@@ -18,6 +18,12 @@ Cache layout written by :func:`prepare_dataset`::
                                             one array per target mask (its positives), plus
                                             _BRIGHT (bright-star mask regions) and _DUST (hard negatives)
     <out>/fields/<field>.median.npy float16 (H, W)    nanmedian of the field's normalized epochs
+
+With short-wavelength data (``sw_dirs``; mosaics registered onto the LW grid by
+``python -m starscreen.register``) every epoch also gets:
+
+    <out>/epochs/<key>.sw.npy          float16 (H, W)   normalized SW image, NaN where invalid
+    <out>/fields/<field>.sw_median.npy float16 (H, W)   nanmedian of the field's SW epochs
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ TARGET_MASKS = ("PSF_MASK", "OFFMASK", "OUTLIER_MASK", "CV_MASK")
 # Its pixels are excluded from the input and the loss.
 STATIC_MASKS = ("LOWCOV_MASK",)
 INPUT_CHANNELS = ("image", "field_median", "difference", "valid")
+SW_CHANNELS = ("sw_image", "sw_field_median", "sw_difference", "sw_valid")
 
 MANIFEST_VERSION = 2
 MAX_POS_COORDS = 200_000  # pixels kept per sampling category
@@ -64,6 +71,12 @@ class Epoch:
     field: str
     mask_path: str
     i2d_path: str
+    sw_path: str | None = None
+
+
+def sw_key(key: str, sw_filter: str) -> str:
+    """The SW partner's key: same visit, module and pixel scale, other filter."""
+    return re.sub(r"^(mosaic_\d+_)[A-Za-z0-9]+(_mod)", rf"\g<1>{sw_filter}\g<2>", key)
 
 
 def epoch_key(path: str | Path) -> str | None:
@@ -102,6 +115,19 @@ def check_same_grid(a: fits.Header, b: fits.Header, what: str) -> None:
         )
 
 
+def _index_i2d(dirs: list[str | Path]) -> dict[str, Path]:
+    by_key: dict[str, Path] = {}
+    for d in dirs:
+        for p in sorted(Path(d).expanduser().rglob("*_i2d.fits")):
+            k = epoch_key(p)
+            if k is None:
+                continue
+            if k in by_key and by_key[k].resolve() != p.resolve():
+                raise ValueError(f"Two i2d files for {k}: {by_key[k]} and {p}")
+            by_key[k] = p
+    return by_key
+
+
 def find_epochs(
     mask_dir: str | Path,
     i2d_dirs: list[str | Path],
@@ -114,15 +140,7 @@ def find_epochs(
 
     Returns the paired epochs and the keys of mask files with no i2d found.
     """
-    i2d_by_key: dict[str, Path] = {}
-    for d in i2d_dirs:
-        for p in sorted(Path(d).expanduser().rglob("*_i2d.fits")):
-            k = epoch_key(p)
-            if k is None:
-                continue
-            if k in i2d_by_key and i2d_by_key[k].resolve() != p.resolve():
-                raise ValueError(f"Two i2d files for {k}: {i2d_by_key[k]} and {p}")
-            i2d_by_key[k] = p
+    i2d_by_key = _index_i2d(i2d_dirs)
 
     epochs, missing = [], []
     for mp in sorted(Path(mask_dir).expanduser().glob("*.fits")):
@@ -208,7 +226,7 @@ def _bbox(valid: np.ndarray) -> list[int]:
 
 
 def prepare_epoch(epoch: Epoch, epoch_dir: Path, stretch: float = 5.0, seed: int = 0) -> dict:
-    """Normalize one epoch and write its arrays. Returns its manifest record."""
+    """Normalize one epoch (and its SW partner, if any) and write its arrays. Returns its manifest record."""
     with fits.open(epoch.i2d_path) as h:
         sci = h["SCI"].data.astype(np.float32)
         sci_header = h["SCI"].header
@@ -223,6 +241,15 @@ def prepare_epoch(epoch: Epoch, epoch_dir: Path, stretch: float = 5.0, seed: int
     del sci
 
     base = epoch_dir / epoch.key
+    sw_stats = None
+    if epoch.sw_path:
+        with fits.open(epoch.sw_path) as h:
+            sw = h["SCI"].data.astype(np.float32)
+            check_same_grid(sci_header, h["SCI"].header, f"{epoch.key} vs SW {Path(epoch.sw_path).name}")
+        sw_valid = valid & np.isfinite(sw)
+        sw_image, sw_stats = robust_asinh(sw, sw_valid, stretch)
+        np.save(f"{base}.sw.npy", sw_image.astype(np.float16))
+        del sw, sw_image
     np.save(f"{base}.image.npy", image.astype(np.float16))
     np.save(f"{base}.valid.npy", valid)
     np.save(f"{base}.target.npy", target)
@@ -238,12 +265,13 @@ def prepare_epoch(epoch: Epoch, epoch_dir: Path, stretch: float = 5.0, seed: int
         "positives": {n: int((target[c].astype(bool) & valid).sum()) for c, n in enumerate(TARGET_MASKS)},
         "sampling_pixels": {k: len(v) for k, v in coords.items() if k.startswith("_")},
         "norm": stats,
+        "sw_norm": sw_stats,
     }
 
 
-def build_field_median(keys: list[str], epoch_dir: Path, out_path: Path, rows: int = 256) -> None:
-    """Pixelwise nanmedian of a field's normalized epochs, in row blocks to bound memory."""
-    images = [np.load(epoch_dir / f"{k}.image.npy", mmap_mode="r") for k in keys]
+def build_field_median(keys: list[str], epoch_dir: Path, out_path: Path, rows: int = 256, kind: str = "image") -> None:
+    """Pixelwise nanmedian of a field's normalized epochs (``kind`` "image" or "sw"), in row blocks."""
+    images = [np.load(epoch_dir / f"{k}.{kind}.npy", mmap_mode="r") for k in keys]
     shape = images[0].shape
     if any(im.shape != shape for im in images):
         raise ValueError(f"Epochs {keys} of one field have different shapes")
@@ -264,8 +292,14 @@ def prepare_dataset(
     field_map: dict[str, str] | None = None,
     stretch: float = 5.0,
     overwrite: bool = False,
+    sw_dirs: list[str | Path] | None = None,
+    sw_filter: str = "F200W",
 ) -> dict:
-    """Build (or update) the training cache. Returns the manifest."""
+    """Build (or update) the training cache. Returns the manifest.
+
+    With ``sw_dirs``, every epoch also needs its SW partner (registered onto the LW
+    grid); epochs without one are skipped and listed in ``missing_sw``.
+    """
     out_dir = Path(out_dir)
     epoch_dir, field_dir = out_dir / "epochs", out_dir / "fields"
     epoch_dir.mkdir(parents=True, exist_ok=True)
@@ -281,14 +315,30 @@ def prepare_dataset(
     epochs, missing = find_epochs(mask_dir, i2d_dirs, field_map)
     for k in missing:
         log.warning("No i2d mosaic found for %s; skipped", k)
+    missing_sw = []
+    if sw_dirs:
+        sw_by_key = _index_i2d(sw_dirs)
+        kept = []
+        for ep in epochs:
+            p = sw_by_key.get(sw_key(ep.key, sw_filter))
+            if p is None:
+                missing_sw.append(ep.key)
+                log.warning("No registered %s mosaic for %s; skipped (run python -m starscreen.register)", sw_filter, ep.key)
+                continue
+            ep.sw_path = str(p)
+            kept.append(ep)
+        epochs = kept
     if not epochs:
-        raise FileNotFoundError("No mask file could be paired with an i2d mosaic")
+        raise FileNotFoundError("No mask file could be paired with an i2d mosaic" + (" and a SW mosaic" if sw_dirs else ""))
 
     records = []
     for i, ep in enumerate(epochs, 1):
         prev = old.get(ep.key)
         cached = all((epoch_dir / f"{ep.key}.{s}").exists() for s in ("image.npy", "valid.npy", "target.npy", "pos.npz"))
-        if prev and cached and prev["mask_path"] == ep.mask_path and prev["i2d_path"] == ep.i2d_path:
+        if ep.sw_path:
+            cached = cached and (epoch_dir / f"{ep.key}.sw.npy").exists()
+        if (prev and cached and prev["mask_path"] == ep.mask_path and prev["i2d_path"] == ep.i2d_path
+                and prev.get("sw_path") == ep.sw_path):
             log.info("[%d/%d] %s cached", i, len(epochs), ep.key)
             records.append({**prev, "field": ep.field})
             continue
@@ -303,15 +353,19 @@ def prepare_dataset(
             log.warning("Field %s has one epoch; its median equals the image and the difference channel is zero", field)
         log.info("Field %s: median of %d epochs", field, len(keys))
         build_field_median(keys, epoch_dir, field_dir / f"{field}.median.npy")
+        if sw_dirs:
+            build_field_median(keys, epoch_dir, field_dir / f"{field}.sw_median.npy", kind="sw")
 
     manifest = {
         "version": MANIFEST_VERSION,
         "target_masks": list(TARGET_MASKS),
-        "input_channels": list(INPUT_CHANNELS),
+        "input_channels": list(INPUT_CHANNELS) + (list(SW_CHANNELS) if sw_dirs else []),
+        "sw_filter": sw_filter if sw_dirs else None,
         "stretch": stretch,
         "epochs": records,
         "fields": fields,
         "missing_i2d": missing,
+        "missing_sw": missing_sw,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))
     return manifest

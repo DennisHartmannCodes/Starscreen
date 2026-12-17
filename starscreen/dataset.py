@@ -3,7 +3,9 @@
 Every sample is a tuple ``(x, y, valid)``:
 
 - ``x``     float32 (4, P, P): normalized image, field median, image - median,
-            valid flag. Invalid pixels are 0 in every channel.
+            valid flag. Invalid pixels are 0 in every channel. Caches built with
+            short-wavelength data add 4 more (8, P, P): the same for the SW image,
+            with its own valid flag (SW has detector gaps).
 - ``y``     float32 (C, P, P): one binary channel per target mask (multi-label).
 - ``valid`` float32 (1, P, P): 1 where the loss should be computed.
 """
@@ -46,18 +48,28 @@ def leave_one_field_out(cache_dir: str | Path) -> list[Fold]:
     ]
 
 
-def make_input(image: np.ndarray, median: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Network input (4, H, W) from normalized image, field median and valid flag.
-
-    Shared by training and prediction so both see identical inputs.
-    Returns the input and the final valid mask (also requires finite values).
-    """
-    img = np.asarray(image, dtype=np.float32)
-    med = np.asarray(median, dtype=np.float32)
+def _channels(img, med, valid):
+    img = np.asarray(img, dtype=np.float32)
+    med = np.asarray(med, dtype=np.float32)
     valid = np.asarray(valid, dtype=bool) & np.isfinite(img) & np.isfinite(med)
     x = np.stack([img, med, img - med, valid.astype(np.float32)])
     x[:3, ~valid] = 0.0
     return x, valid
+
+
+def make_input(image: np.ndarray, median: np.ndarray, valid: np.ndarray,
+               sw: np.ndarray | None = None, sw_median: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Network input (4 or 8, H, W) from normalized image, field median and valid flag (and SW).
+
+    Shared by training and prediction so both see identical inputs.
+    Returns the input and the final LW valid mask (also requires finite values);
+    the loss uses the LW mask, SW gaps only zero the SW channels.
+    """
+    x, valid = _channels(image, median, valid)
+    if sw is None:
+        return x, valid
+    xs, _ = _channels(sw, sw_median, valid)
+    return np.concatenate([x, xs]), valid
 
 
 class _CacheReader:
@@ -72,6 +84,7 @@ class _CacheReader:
             raise KeyError(f"Epochs not in cache: {unknown}")
         self.records = [by_key[k] for k in keys]
         self.target_masks = manifest["target_masks"]
+        self.has_sw = "sw_image" in manifest["input_channels"]
         self._open: dict[str, dict] = {}
 
     def __getstate__(self):
@@ -92,12 +105,17 @@ class _CacheReader:
                 "bright": pos["_BRIGHT"],
                 "dust": pos["_DUST"],
             }
+            if self.has_sw:
+                self._open[key]["sw"] = np.load(f"{ep}.sw.npy", mmap_mode="r")
+                self._open[key]["sw_median"] = np.load(
+                    self.cache_dir / "fields" / f"{rec['field']}.sw_median.npy", mmap_mode="r")
         return self._open[key]
 
     def sample(self, i: int, y0: int, x0: int, size: int):
         a = self.arrays(i)
         sl = (slice(y0, y0 + size), slice(x0, x0 + size))
-        x, valid = make_input(a["image"][sl], a["median"][sl], a["valid"][sl])
+        sw = (a["sw"][sl], a["sw_median"][sl]) if self.has_sw else (None, None)
+        x, valid = make_input(a["image"][sl], a["median"][sl], a["valid"][sl], *sw)
         y = a["target"][(slice(None), *sl)].astype(np.float32)
         return x, y, valid[None].astype(np.float32)
 

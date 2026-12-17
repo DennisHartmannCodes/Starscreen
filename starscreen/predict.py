@@ -45,7 +45,7 @@ import torch
 from astropy.io import fits
 from scipy import ndimage
 
-from .data import _celestial_wcs, check_same_grid, epoch_key, field_id, robust_asinh
+from .data import _celestial_wcs, check_same_grid, epoch_key, field_id, robust_asinh, sw_key
 from .dataset import make_input
 from .train import load_model, pick_device
 
@@ -62,6 +62,8 @@ class Epoch:
     truth: dict[str, np.ndarray] | None = None
     lowcov_from: str | None = None
     z: np.ndarray | None = None  # float16, (sci - median) / pixel noise, for the variability filter
+    sw: np.ndarray | None = None  # normalized SW image on this grid, NaN where invalid
+    sw_path: Path | None = None
 
 
 VAR_SYSTEMATIC = 0.05  # fractional change treated as non-variable (alignment, PSF, calibration)
@@ -149,6 +151,16 @@ def _mask_files(mask_dir: str | Path | None) -> dict[str, Path]:
     return out
 
 
+def load_sw(path: Path, header: fits.Header, valid: np.ndarray, stretch: float) -> np.ndarray:
+    """A registered SW mosaic (python -m starscreen.register), normalized as in training."""
+    with fits.open(path) as h:
+        sw = h["SCI"].data.astype(np.float32)
+        check_same_grid(header, h["SCI"].header, f"SW {path.name}")
+    sw_valid = valid & np.isfinite(sw)
+    image, _ = robust_asinh(sw, sw_valid, stretch)
+    return image.astype(np.float16).astype(np.float32)
+
+
 def load_epoch(path: Path, stretch: float, mask_file: Path | None, target_masks: list[str]) -> Epoch:
     with fits.open(path) as h:
         sci = h["SCI"].data.astype(np.float32)
@@ -226,6 +238,8 @@ def predict_probs(
     batch_size: int = 8,
     device: torch.device | str = "cpu",
     tta: bool = False,
+    sw: np.ndarray | None = None,
+    sw_median: np.ndarray | None = None,
 ) -> np.ndarray:
     """Per-mask probabilities (C, H, W) for a whole mosaic, from overlapping blended tiles.
 
@@ -244,7 +258,12 @@ def predict_probs(
     tiles = [(y, x) for y in _starts(H, ph, stride) for x in _starts(W, pw, stride) if valid[y : y + ph, x : x + pw].any()]
     for b in range(0, len(tiles), batch_size):
         batch = tiles[b : b + batch_size]
-        xs = np.stack([make_input(image[y : y + ph, x : x + pw], median[y : y + ph, x : x + pw], valid[y : y + ph, x : x + pw])[0] for y, x in batch])
+        xs = []
+        for y, x in batch:
+            sl = np.s_[y : y + ph, x : x + pw]
+            extra = (sw[sl], sw_median[sl]) if sw is not None else ()
+            xs.append(make_input(image[sl], median[sl], valid[sl], *extra)[0])
+        xs = np.stack(xs)
         xt = torch.from_numpy(xs).to(device)
         prob = sum(inv(torch.sigmoid(model(fwd(xt)))) for fwd, inv in transforms) / len(transforms)
         prob = prob.float().cpu().numpy()
@@ -293,6 +312,7 @@ def write_fits(
     ph["MODEPOCH"] = (meta["model_epoch"], "training epoch of checkpoint")
     ph["NFLDEPO"] = (meta["field_epochs"], "epochs in field median")
     ph["TTA"] = (meta["tta"], "8-fold rotation/flip test-time augmentation")
+    ph["SWSRC"] = str(epoch.sw_path) if epoch.sw_path else "none"
     ph["LOWCOV"] = epoch.lowcov_from or "none"
     ph["VARCUT"] = (meta.get("variability_cut") or 0.0, "variability filter cut (0 = off)")
     ph["VARMASKS"] = (",".join(meta.get("variability_masks") or []) or "none", "masks filtered by variability")
@@ -348,6 +368,7 @@ def predict(
     variability_cut: float | None = 2.0,
     variability_masks: tuple[str, ...] = ("CV_MASK",),
     min_var_epochs: int = 5,
+    sw_inputs: list[str | Path] | None = None,
 ) -> list[dict]:
     """Predict every epoch in ``inputs`` and write one FITS each. Returns per-epoch results.
 
@@ -358,6 +379,9 @@ def predict(
     ``variability_cut`` (None or 0 disables) removes connected regions of
     ``variability_masks`` that change between epochs, for fields with at least
     ``min_var_epochs`` epochs; see the module docstring.
+
+    Models trained with SW channels need ``sw_inputs``: files or directories of SW
+    mosaics registered onto each epoch's grid (python -m starscreen.register).
     """
     dev = pick_device(device)
     model, ckpt = load_model(checkpoint, dev)
@@ -373,7 +397,27 @@ def predict(
 
     paths = find_inputs(inputs)
     log.info("%d i2d mosaic(s); model %s (epoch %s) on %s", len(paths), checkpoint, ckpt.get("epoch"), dev)
-    epochs = [load_epoch(p, stretch, masks.get(epoch_key(p) or ""), names) for p in paths]
+    sw_filter = ckpt.get("sw_filter")
+    uses_sw = "sw_image" in ckpt.get("input_channels", [])
+    if uses_sw and not sw_inputs:
+        raise ValueError(f"This model also takes {sw_filter} images: pass them with --sw "
+                         "(registered onto the LW grid by python -m starscreen.register)")
+    if not uses_sw and sw_inputs:
+        log.warning("This model has no SW input channels; --sw ignored")
+    sw_by_key = {epoch_key(p): p for p in find_inputs(sw_inputs)} if uses_sw else {}
+    # A folder can hold both filters; the LW epochs are the ones that are not the SW filter.
+    if uses_sw:
+        sw_files = set(sw_by_key.values())
+        paths = [p for p in paths if p not in sw_files and f"_{sw_filter}_".upper() not in p.name.upper()]
+    epochs = []
+    for p in paths:
+        e = load_epoch(p, stretch, masks.get(epoch_key(p) or ""), names)
+        if uses_sw:
+            sp = sw_by_key.get(sw_key(e.name, sw_filter))
+            if sp is None:
+                raise FileNotFoundError(f"No registered {sw_filter} mosaic for {e.name} in {sw_inputs}")
+            e.sw, e.sw_path = load_sw(sp, e.header, e.valid, stretch), sp
+        epochs.append(e)
     results = []
     groups = {e.name: [e] for e in epochs} if per_epoch else group_fields(epochs)
     for field, members in groups.items():
@@ -381,6 +425,7 @@ def predict(
             log.warning("Field %s: only one epoch given, so the difference channel is zero. "
                         "Pass every epoch of the field together.", field)
         median = field_median([e.image for e in members])
+        sw_median = field_median([e.sw for e in members]) if uses_sw else None
         scatter = None
         if variability_cut and len(members) >= min_var_epochs:
             scatter = temporal_scatter([e.z for e in members])
@@ -391,7 +436,7 @@ def predict(
             out_path = out_dir / f"{e.name}_predmask.fits"
             if out_path.exists() and not overwrite:
                 raise FileExistsError(f"{out_path} exists; pass --overwrite")
-            probs = predict_probs(model, e.image, median, e.valid, patch, overlap, batch_size, dev, tta)
+            probs = predict_probs(model, e.image, median, e.valid, patch, overlap, batch_size, dev, tta, e.sw, sw_median)
             binary = {n: probs[c] > thr[n] for c, n in enumerate(names)}
             dropped = {}
             if scatter is not None:
@@ -408,7 +453,7 @@ def predict(
                 res["score"] = {n: score(binary[n], e.truth[n], e.valid) for n in names}
             results.append(res)
             log.info("%s -> %s", e.name, out_path)
-        del median, scatter
+        del median, sw_median, scatter
     return results
 
 
@@ -434,12 +479,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--variability-mask", action="append", metavar="MASK",
                    help="mask to filter by variability (repeatable; default: CV_MASK)")
     p.add_argument("--min-var-epochs", type=int, default=5, help="fewest epochs for the variability filter (default: 5)")
+    p.add_argument("--sw", action="append", metavar="PATH",
+                   help="SW mosaics registered onto the LW grids (python -m starscreen.register); "
+                        "required by models trained with SW channels (repeatable)")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     results = predict(args.checkpoint, args.inputs, args.out, args.masks, args.threshold, args.overlap,
                       args.batch_size, args.tta, args.device, not args.no_probs, args.overwrite, args.per_epoch,
-                      args.variability_cut, tuple(args.variability_mask or ["CV_MASK"]), args.min_var_epochs)
+                      args.variability_cut, tuple(args.variability_mask or ["CV_MASK"]), args.min_var_epochs, args.sw)
     for r in results:
         frac = ", ".join(f"{n.removesuffix('_MASK')} {f:.2%}" for n, f in r["masked_fraction"].items())
         print(f"\n{r['epoch']} ({r['field']}) -> {r['output']}\n  masked: {frac}")

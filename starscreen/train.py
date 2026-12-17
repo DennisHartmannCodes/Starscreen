@@ -196,6 +196,7 @@ def train(cfg: TrainConfig) -> dict:
         "split": asdict(split),
         "target_masks": names,
         "input_channels": manifest["input_channels"],
+        "sw_filter": manifest.get("sw_filter"),
         "stretch": manifest["stretch"],
     }
     best, best_epoch, best_metrics = -math.inf, None, None

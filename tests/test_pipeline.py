@@ -424,3 +424,89 @@ def test_variability_filter_skipped_with_few_epochs(cache, tmp_path):
         assert h[0].header["VARCUT"] == 2.0 and "VARDRP4" in h[0].header  # CV_MASK is the 4th mask
     with pytest.raises(ValueError, match="not outputs"):
         predict(s["run_dir"] + "/best.pt", [i2d_dir], tmp_path / "p3", device="cpu", variability_masks=("NOPE",))
+
+
+def _star_field(shape, stars, sigma, rng, noise=0.01):
+    """Gaussian stars at (x, y) positions on a noisy background."""
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    img = rng.normal(0.1, noise, shape)
+    for (x, y), f in stars:
+        img += f * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma**2))
+    return img.astype(np.float32)
+
+
+def test_register_recovers_known_offset():
+    from starscreen.register import register, resample
+
+    rng = np.random.default_rng(1)
+    Hl, Wl = 240, 260
+    lw_stars = [((x, y), f) for x, y, f in zip(rng.uniform(15, Wl - 15, 120), rng.uniform(15, Hl - 15, 120),
+                                               rng.uniform(5, 40, 120))]
+    # SW pixels are half the size and offset by (1.3, -2.2) SW pixels; the SW WCS ignores the offset.
+    true = np.array([[2.0, 0.0], [0.0, 2.0], [0.5 + 1.3, 0.5 - 2.2]])
+    sw_stars = [((np.array([x, y, 1.0]) @ true), f) for (x, y), f in lw_stars]
+    lw = _star_field((Hl, Wl), lw_stars, 1.2, rng)
+    sw = _star_field((2 * Hl, 2 * Wl), [((p[0], p[1]), f) for p, f in sw_stars], 1.4, rng)
+    hl = _header(10.0, 20.0)
+    hl.update(CRPIX1=Wl / 2, CRPIX2=Hl / 2)
+    hs = _header(10.0, 20.0)
+    hs.update(CDELT1=hl["CDELT1"] / 2, CDELT2=hl["CDELT2"] / 2, CRPIX1=Wl + 0.5, CRPIX2=Hl + 0.5)
+
+    reg = register(lw, hl, sw, hs, snr=10, search_arcsec=0.4)
+    assert reg.n_used >= 50
+    np.testing.assert_allclose(reg.coef, true, atol=0.05)
+    assert reg.rms_mas < 3 and reg.wcs_rms_mas > 60
+
+    out = resample(sw, reg.coef, lw.shape)
+    assert out.shape == lw.shape
+    # Stars land where the LW stars are: brightest LW star is a peak in the resampled SW too.
+    (x, y), _ = max(lw_stars, key=lambda s: s[1])
+    yi, xi = int(round(y)), int(round(x))
+    win = out[yi - 2 : yi + 3, xi - 2 : xi + 3]
+    assert np.unravel_index(np.nanargmax(win), win.shape) == (2, 2)
+
+
+def test_sw_channels_train_and_predict(tmp_path):
+    from starscreen.data import sw_key
+    from starscreen.predict import predict
+    from starscreen.train import TrainConfig, load_model, train
+
+    rng = np.random.default_rng(0)
+    mask_dir, i2d_dir, sw_dir = tmp_path / "masks", tmp_path / "i2d", tmp_path / "sw"
+    for d in (mask_dir, i2d_dir, sw_dir):
+        d.mkdir()
+    keys = [_write_epoch(mask_dir, i2d_dir, obs, 10.0, 20.0, rng) for obs in ["01000001001", "01000002001"]]
+    for k in keys:  # "registered" SW on the LW grid, with a detector gap
+        with fits.open(i2d_dir / f"{k}_i2d.fits") as h:
+            sci, hdr = h["SCI"].data.copy(), h["SCI"].header
+        sci[:, 50:54] = np.nan
+        fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(sci * 2, header=hdr, name="SCI")]).writeto(
+            sw_dir / f"{sw_key(k, 'F200W')}_i2d.fits")
+    assert sw_key(keys[0], "F200W") == "mosaic_01000001001_F200W_modB_pixscale60"
+
+    out = tmp_path / "cache"
+    m = prepare_dataset(mask_dir, [i2d_dir], out, sw_dirs=[sw_dir])
+    assert m["input_channels"][4:] == ["sw_image", "sw_field_median", "sw_difference", "sw_valid"]
+    assert m["sw_filter"] == "F200W" and m["missing_sw"] == []
+    ds = PatchDataset(out, keys, patch_size=32, length=4, pos_fraction=1.0, bright_fraction=0, dust_fraction=0)
+    x, _, v = ds[0]
+    assert x.shape == (8, 32, 32)
+    assert (x[7] <= x[3]).all()  # SW valid only where LW valid
+
+    s = train(TrainConfig(cache=str(out), out=str(tmp_path / "runs"), holdout_rows=0.4, epochs=1, steps_per_epoch=2,
+                          batch_size=2, patch_size=32, base=8, depth=2, workers=0, device="cpu"))
+    ckpt_path = s["run_dir"] + "/best.pt"
+    model, ckpt = load_model(ckpt_path)
+    assert ckpt["model_kwargs"]["in_channels"] == 8 and ckpt["sw_filter"] == "F200W"
+
+    with pytest.raises(ValueError, match="--sw"):
+        predict(ckpt_path, [i2d_dir], tmp_path / "p0", device="cpu")
+    res = predict(ckpt_path, [i2d_dir], tmp_path / "pred", device="cpu", sw_inputs=[sw_dir])
+    assert len(res) == 2
+    with fits.open(res[0]["output"]) as h:
+        assert h[0].header["SWSRC"].endswith("_i2d.fits")
+
+    # Without the SW partner an epoch is skipped at prepare time.
+    (sw_dir / f"{sw_key(keys[1], 'F200W')}_i2d.fits").unlink()
+    m = prepare_dataset(mask_dir, [i2d_dir], tmp_path / "cache2", sw_dirs=[sw_dir])
+    assert m["missing_sw"] == [keys[1]] and len(m["epochs"]) == 1

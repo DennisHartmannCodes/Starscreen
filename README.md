@@ -10,6 +10,7 @@ Learns the hand-made masks used for local pixel infilling of JWST NIRCam mosaics
 - **Time series as input.** 4 channels: per-image normalized image (robust asinh), per-field median across epochs, their difference, and a valid flag. Stars are mostly in the median, varying dust in the difference.
 - **Patch sampling steered at hard cases.** 384 px patches; 40% centred on a masked pixel (mask chosen uniformly, so rare masks are seen often), 15% on bright-star regions (connected PSF/OFFMASK areas of at least 2000 px) so long spikes are learned, 15% on hard negatives (bright smooth emission at least 8 px from any mask, mostly dust), the rest anywhere.
 - **Variability filter for galaxies.** At prediction, with at least 5 epochs of a field, a predicted CV_MASK region is removed unless at least a quarter of it is as stable across epochs as empty sky (changes beyond noise plus 5% of the brightness count as variable). Galaxies do not change; dust does. Not applied to PSF_MASK or OFFMASK, because spikes rotate between epochs as the position angle changes.
+- **Optional short-wavelength channels.** F200W can be added as 4 more input channels (image, field median, difference, valid). NIRCam takes both filters at once, so the same stars are in both, but the F200W mosaic's WCS can be hundreds of mas off the F444W grid the masks are drawn on. `starscreen.register` matches stars between the two filters, fits an affine map (about 2–3 mas residual) and resamples F200W onto the F444W grid.
 - **Leave-one-field-out validation.** Epochs of one field share the same sky, so validating on held-out epochs of a training field would overstate performance on new fields.
 
 ## Usage
@@ -19,8 +20,16 @@ Learns the hand-made masks used for local pixel infilling of JWST NIRCam mosaics
     uv run python -m starscreen.train --all-folds        # or --test-field F, or --holdout-rows 0.2 with one field
     uv run python -m starscreen.predict runs/<run>/best.pt <i2d files or dir> --out predictions
 
+With F200W:
+
+    uv run python -m starscreen.register --lw <F444W i2d dir> --sw <F200W i2d dir> --out data/sw
+    uv run python -m starscreen.prepare --masks <mask dir> --i2d <i2d dir> --sw data/sw --out data/cache_sw
+    uv run python -m starscreen.predict runs/<run>/best.pt <F444W i2d dir> --sw <registered F200W dir> --out predictions
+
+- **register** pairs mosaics by visit and module, and refuses a fit with residuals above 10 mas. Its output is named like the F444W mosaic with the filter replaced, e.g. `mosaic_<obs>_F200W_modB_pixscale60_i2d.fits`.
 - **prepare** pairs each mask file with its i2d mosaic by filename (`mosaic_<obs>_<filter>_<module>_pixscale<N>_...`). Both must be on the same pixel grid.
 - **train** writes `best.pt`, `last.pt` and `metrics.jsonl` per run under `runs/`.
+- **predict** needs `--sw` for models trained with F200W and refuses to run without it.
 - **predict** takes every epoch of a field together, since the field median is computed from all of them. `--masks DIR` applies hand-made LOWCOV masks and scores predictions against the hand-made masks. `--tta` averages over 8 rotations/flips. `--threshold` sets the probability cut-off, for all masks or per mask. `--per-epoch` treats each epoch as its own field (median equals the image, difference channel zero). Use it with models trained on single-epoch fields, which never saw a real difference channel. `--variability-cut` sets the variability filter's cut-off (default 2.0, `0` turns it off) and `--variability-mask` the masks it applies to (default CV_MASK).
 
 Each `--help` lists all options.
@@ -31,8 +40,8 @@ One FITS file per epoch, `<name>_predmask.fits`, on the input's pixel grid and W
 
 | Extension | Content |
 |---|---|
-| `PRIMARY` | Header only: input file, checkpoint, thresholds, epochs in field median, LOWCOV source |
-| `PSF_MASK`, `OFFMASK`, `OUTLIER_MASK` | uint8 0/1 masks |
+| `PRIMARY` | Header only: input file, F200W file (`SWSRC`), checkpoint, thresholds, epochs in field median, LOWCOV source, variability filter |
+| `PSF_MASK`, `OFFMASK`, `OUTLIER_MASK`, `CV_MASK` | uint8 0/1 masks |
 | `VALID` | uint8, 1 where a prediction was made |
 | `PROB_*` | float32 probabilities, NaN where not valid (omit with `--no-probs`) |
 
@@ -51,6 +60,12 @@ One FITS file per epoch, `<name>_predmask.fits`, on the input's pixel grid and W
 - These module A and module B notes are from the model before CV_MASK was learned. With the current model and the variability filter, module B has 58–62 of 66 galaxy candidates more than half masked (previously 10–13), and spike masks follow the spikes more closely.
 - Dust is still falsely masked. On bright smooth emission away from detected sources, PSF_MASK marks about 5% and CV_MASK 1.5–1.7% (3.4–4.1% without the filter). Multi-epoch training data should help most, since the model has never seen a non-zero difference channel.
 
+**F200W trial.** Same training run with F200W channels added (`runs/v3sw`):
+- Held-out rows: validation loss 0.69 against 0.61 without F200W, PSF F1 0.75 vs 0.77, CV F1 0.69 vs 0.70. With one training image, the extra channels mostly help the model memorise it faster.
+- Maki module B: bright stars are masked as one solid region with spikes, where the F444W-only model was patchy and labelled some spikes OFFMASK. Galaxies are found about as often (57–59 of 66), but with less of each marked CV_MASK. Fewer off-field streaks are marked.
+- Dust: the earlier "about 5% PSF_MASK on dust" figure was mostly bright-star halos. On red dust away from bright stars, both models mask under 0.5%. False positives remain on dust filaments next to stars.
+- Kept as an option; the F444W-only model stays current until there is multi-epoch training data to compare on.
+
 **Limits.** LOWCOV cannot be derived from a single i2d, so on new fields predictions cover all finite pixels.
 
 **Next.**
@@ -61,6 +76,6 @@ One FITS file per epoch, `<name>_predmask.fits`, on the input's pixel grid and W
 
     uv run pytest
 
-16 tests on synthetic two-field data. Covers grid checks, field medians, fold separation, row-band holdout, loss masking, the training loop, seam-free tiled prediction with and without TTA, and per-epoch prediction.
+23 tests on synthetic data. Covers grid checks, field medians, fold separation, row-band holdout, patch sampling, loss masking, the training loop, seam-free tiled prediction with and without TTA, per-epoch prediction, the variability filter, F200W registration and F200W channels end to end.
 
 `initialexploration.ipynb` is an earlier exploration of PSF centroiding with a soft-argmax network.
