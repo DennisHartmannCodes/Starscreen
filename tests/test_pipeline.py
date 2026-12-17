@@ -45,6 +45,7 @@ def _write_epoch(mask_dir, i2d_dir, obs, ra, dec, rng, shift_grid=False):
         "LOWCOV_MASK": lowcov,
     }
     masks["OUTLIER_MASK"][40, 50] = True
+    masks["CV_MASK"][60:66, 20:28] = True  # a "galaxy"
     hdus = [fits.PrimaryHDU(np.nan_to_num(sci).astype(np.float64), header=hdr)]
     hdus[0].header["EXTNAME"] = "NO_STARS"
     hdus += [fits.ImageHDU(m.astype(np.uint8), header=hdr, name=n) for n, m in masks.items()]
@@ -113,14 +114,16 @@ def test_folds_hold_out_whole_fields(cache):
 def test_patch_dataset_shapes_and_determinism(cache):
     out, m = cache
     keys = [e["key"] for e in m["epochs"]]
-    ds = PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0, min_valid=0.5)
+    ds = PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0, bright_fraction=0, dust_fraction=0,
+                      min_valid=0.5)
     x, y, v = ds[0]
     assert x.shape == (4, 32, 32) and y.shape == (len(TARGET_MASKS), 32, 32) and v.shape == (1, 32, 32)
     assert torch.isfinite(x).all()
     assert (x[:3][v.expand(3, -1, -1) == 0] == 0).all()
     assert all(torch.equal(a, b) for a, b in zip(ds[3], ds[3]))
     ds.set_epoch(1)
-    assert not torch.equal(ds[3][0], PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0)[3][0])
+    assert not torch.equal(ds[3][0], PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0,
+                                                  bright_fraction=0, dust_fraction=0)[3][0])
     # positive oversampling actually finds masks
     assert sum(ds[i][1].sum() > 0 for i in range(20)) >= 15
 
@@ -207,7 +210,7 @@ def test_training_runs_all_folds_and_reloads(cache, tmp_path):
     s = train(TrainConfig(**{**cfg.__dict__, "holdout_rows": 0.4}))
     model, ckpt = load_model(s["run_dir"] + "/best.pt")
     assert ckpt["split"]["val_rows"] == [0.6, 1.0] or ckpt["split"]["val_rows"] == (0.6, 1.0)
-    assert model(torch.zeros(1, 4, 32, 32)).shape == (1, 3, 32, 32)
+    assert model(torch.zeros(1, 4, 32, 32)).shape == (1, len(TARGET_MASKS), 32, 32)
 
     with pytest.raises(ValueError, match="Unknown field"):
         train(TrainConfig(**{**cfg.__dict__, "test_field": "nope"}))
@@ -306,3 +309,68 @@ def test_predict_per_epoch_ignores_other_epochs(cache, tmp_path):
     assert len(res) == 4 and len({r["field"] for r in res}) == 4
     with fits.open(res[0]["output"]) as h:
         assert h[0].header["NFLDEPO"] == 1
+
+
+def test_bright_star_and_dust_sampling(tmp_path, monkeypatch):
+    import starscreen.data as data
+
+    rng = np.random.default_rng(3)
+    mask_dir, i2d_dir = tmp_path / "m", tmp_path / "i"
+    mask_dir.mkdir()
+    i2d_dir.mkdir()
+    for obs in ["04000001001", "04000002001"]:
+        _write_epoch(mask_dir, i2d_dir, obs, 5.0, 6.0, rng)
+    monkeypatch.setattr(data, "BRIGHT_MIN_AREA", 50)  # synthetic stars are small
+    out = tmp_path / "c"
+    m = prepare_dataset(mask_dir, [i2d_dir], out)
+    e = m["epochs"][0]
+    assert e["sampling_pixels"]["_BRIGHT"] > 0 and e["sampling_pixels"]["_DUST"] > 0
+
+    pos = np.load(out / "epochs" / f"{e['key']}.pos.npz")
+    target = np.load(out / "epochs" / f"{e['key']}.target.npy")
+    from scipy import ndimage
+
+    dist = ndimage.distance_transform_edt(~target.any(0))
+    assert (dist[tuple(pos["_DUST"].T)] > data.DUST_CLEARANCE - 1).all()  # hard negatives stay clear of masks
+
+    keys = [r["key"] for r in m["epochs"]]
+    for kind, coords in (("bright", pos["_BRIGHT"]), ("dust", pos["_DUST"])):
+        fr = dict(pos_fraction=0.0, bright_fraction=1.0 if kind == "bright" else 0.0,
+                  dust_fraction=1.0 if kind == "dust" else 0.0)
+        ds = PatchDataset(out, [e["key"]], patch_size=32, length=30, min_valid=0.0, augment=False, **fr)
+        seen = []
+        orig = ds.reader.sample
+        ds.reader.sample = lambda i, y0, x0, size: seen.append((y0, x0)) or orig(i, y0, x0, size)
+        for i in range(30):
+            ds[i]
+        hits = [((coords[:, 0] >= y0) & (coords[:, 0] < y0 + 32) & (coords[:, 1] >= x0) & (coords[:, 1] < x0 + 32)).any()
+                for y0, x0 in seen]
+        assert all(hits), kind
+
+    with pytest.raises(ValueError, match="fractions"):
+        PatchDataset(out, keys, patch_size=32, pos_fraction=0.8, bright_fraction=0.3)
+
+
+def test_old_cache_version_is_rejected(cache):
+    from starscreen.data import load_manifest
+
+    out, _ = cache
+    m = json.loads((out / "manifest.json").read_text())
+    m["version"] = 1
+    (out / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="rerun"):
+        load_manifest(out)
+
+
+def test_group_fields_separates_grids_at_same_position():
+    from pathlib import Path
+
+    from starscreen.predict import Epoch, group_fields
+
+    def ep(name, nx):
+        h = _header(10.0, 20.0)
+        h["NAXIS1"], h["NAXIS2"] = nx, nx
+        return Epoch(name, Path(f"{name}_i2d.fits"), h, np.zeros((nx, nx), np.float32), np.ones((nx, nx), bool))
+
+    groups = group_fields([ep("a", 64), ep("b", 64), ep("c", 128)])
+    assert sorted(len(g) for g in groups.values()) == [1, 2]

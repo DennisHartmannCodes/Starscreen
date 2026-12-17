@@ -14,7 +14,9 @@ Cache layout written by :func:`prepare_dataset`::
     <out>/epochs/<key>.image.npy    float16 (H, W)    normalized image, NaN where invalid
     <out>/epochs/<key>.valid.npy    bool    (H, W)    finite input and not LOWCOV
     <out>/epochs/<key>.target.npy   uint8   (C, H, W) one channel per TARGET_MASKS entry
-    <out>/epochs/<key>.pos.npz      int32   per-channel (N, 2) positive pixel coords (subsampled)
+    <out>/epochs/<key>.pos.npz      int32   (N, 2) pixel coords (subsampled) for patch sampling:
+                                            one array per target mask (its positives), plus
+                                            _BRIGHT (bright-star mask regions) and _DUST (hard negatives)
     <out>/fields/<field>.median.npy float16 (H, W)    nanmedian of the field's normalized epochs
 """
 
@@ -29,20 +31,29 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
+from scipy import ndimage
 from astropy.wcs import WCS, FITSFixedWarning
 
 log = logging.getLogger(__name__)
 
 # Masks the network learns. They overlap, so each is its own sigmoid channel
-# (multi-label), not a class in a one-hot softmax.
-TARGET_MASKS = ("PSF_MASK", "OFFMASK", "OUTLIER_MASK")
-# Masks that are fixed per field (identical across epochs); never learned.
-# LOWCOV pixels are additionally excluded from the input and the loss.
-STATIC_MASKS = ("CV_MASK", "LOWCOV_MASK")
+# (multi-label), not a class in a one-hot softmax. CV_MASK marks galaxies: it is
+# identical across epochs because galaxies do not move, not because it comes
+# from the footprint, so it is learned too.
+TARGET_MASKS = ("PSF_MASK", "OFFMASK", "OUTLIER_MASK", "CV_MASK")
+# Coverage mask, derived from the footprint of the whole time series; never learned.
+# Its pixels are excluded from the input and the loss.
+STATIC_MASKS = ("LOWCOV_MASK",)
 INPUT_CHANNELS = ("image", "field_median", "difference", "valid")
 
-MANIFEST_VERSION = 1
-MAX_POS_COORDS = 200_000  # positive pixels kept per channel for patch sampling
+MANIFEST_VERSION = 2
+MAX_POS_COORDS = 200_000  # pixels kept per sampling category
+
+# Patch-sampling categories besides the per-mask positives.
+BRIGHT_MIN_AREA = 2000  # a connected PSF/OFFMASK region at least this big counts as a bright star
+DUST_SMOOTH_SIGMA = 4.0  # px; smoothing before picking bright extended emission
+DUST_PERCENTILE = 90.0  # "bright" = above this percentile of the smoothed, unmasked image
+DUST_CLEARANCE = 8  # px; hard negatives keep at least this distance from every mask
 
 _KEY_RE = re.compile(r"^(mosaic_\d+_[A-Za-z0-9]+_mod[A-Za-z]+_pixscale\d+)_")
 
@@ -85,7 +96,7 @@ def check_same_grid(a: fits.Header, b: fits.Header, what: str) -> None:
     )
     if not same:
         raise ValueError(
-            f"{what}: i2d and mask file are on different pixel grids "
+            f"{what}: different pixel grids "
             f"(shapes {shape_a} vs {shape_b}, CRVAL {wa.wcs.crval} vs {wb.wcs.crval}, "
             f"CRPIX {wa.wcs.crpix} vs {wb.wcs.crpix}). Reproject the i2d onto the mask grid first."
         )
@@ -150,13 +161,44 @@ def robust_asinh(image: np.ndarray, valid: np.ndarray, stretch: float = 5.0) -> 
     return out, {"median": med, "sigma_mad": sigma, "stretch": stretch}
 
 
-def _positive_coords(target: np.ndarray, valid: np.ndarray, rng: np.random.Generator) -> dict[str, np.ndarray]:
-    out = {}
-    for c, name in enumerate(TARGET_MASKS):
-        yx = np.argwhere(target[c].astype(bool) & valid).astype(np.int32)
-        if len(yx) > MAX_POS_COORDS:
-            yx = yx[rng.choice(len(yx), MAX_POS_COORDS, replace=False)]
-        out[name] = yx
+def _coords(mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    yx = np.argwhere(mask).astype(np.int32)
+    if len(yx) > MAX_POS_COORDS:
+        yx = yx[rng.choice(len(yx), MAX_POS_COORDS, replace=False)]
+    return yx
+
+
+def bright_star_mask(target: np.ndarray) -> np.ndarray:
+    """Pixels of connected PSF/OFFMASK regions of at least BRIGHT_MIN_AREA pixels."""
+    star = target[TARGET_MASKS.index("PSF_MASK")].astype(bool) | target[TARGET_MASKS.index("OFFMASK")].astype(bool)
+    labels, n = ndimage.label(star)
+    if n == 0:
+        return np.zeros_like(star)
+    big = np.flatnonzero(np.bincount(labels.ravel())[1:] >= BRIGHT_MIN_AREA) + 1
+    return np.isin(labels, big)
+
+
+def dust_mask(image: np.ndarray, target: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Hard negatives: bright, smooth emission well away from every mask (mostly dust).
+
+    Smoothing first means compact sources count less than extended emission.
+    """
+    w = valid.astype(np.float32)
+    num = ndimage.gaussian_filter(np.where(valid, image, 0).astype(np.float32), DUST_SMOOTH_SIGMA)
+    den = ndimage.gaussian_filter(w, DUST_SMOOTH_SIGMA)
+    smooth = num / np.maximum(den, 1e-6)
+    masked = target.any(0)
+    far = ndimage.distance_transform_edt(~masked) > DUST_CLEARANCE if masked.any() else np.ones_like(valid)
+    clear = valid & far
+    if not clear.any():
+        return clear
+    return clear & (smooth > np.percentile(smooth[clear], DUST_PERCENTILE))
+
+
+def _sampling_coords(image, target, valid, rng) -> dict[str, np.ndarray]:
+    out = {name: _coords(target[c].astype(bool) & valid, rng) for c, name in enumerate(TARGET_MASKS)}
+    out["_BRIGHT"] = _coords(bright_star_mask(target) & valid, rng)
+    out["_DUST"] = _coords(dust_mask(image, target, valid), rng)
     return out
 
 
@@ -184,7 +226,8 @@ def prepare_epoch(epoch: Epoch, epoch_dir: Path, stretch: float = 5.0, seed: int
     np.save(f"{base}.image.npy", image.astype(np.float16))
     np.save(f"{base}.valid.npy", valid)
     np.save(f"{base}.target.npy", target)
-    np.savez(f"{base}.pos.npz", **_positive_coords(target, valid, np.random.default_rng(seed)))
+    coords = _sampling_coords(image, target, valid, np.random.default_rng(seed))
+    np.savez(f"{base}.pos.npz", **coords)
 
     n_valid = int(valid.sum())
     return {
@@ -193,6 +236,7 @@ def prepare_epoch(epoch: Epoch, epoch_dir: Path, stretch: float = 5.0, seed: int
         "valid_bbox": _bbox(valid),
         "n_valid": n_valid,
         "positives": {n: int((target[c].astype(bool) & valid).sum()) for c, n in enumerate(TARGET_MASKS)},
+        "sampling_pixels": {k: len(v) for k, v in coords.items() if k.startswith("_")},
         "norm": stats,
     }
 
@@ -231,7 +275,7 @@ def prepare_dataset(
     old = {}
     if manifest_path.exists() and not overwrite:
         prev = json.loads(manifest_path.read_text())
-        if prev.get("stretch") == stretch:
+        if prev.get("stretch") == stretch and prev.get("version") == MANIFEST_VERSION:
             old = {e["key"]: e for e in prev["epochs"]}
 
     epochs, missing = find_epochs(mask_dir, i2d_dirs, field_map)
@@ -276,5 +320,6 @@ def prepare_dataset(
 def load_manifest(cache_dir: str | Path) -> dict:
     m = json.loads((Path(cache_dir) / "manifest.json").read_text())
     if m.get("version") != MANIFEST_VERSION:
-        raise ValueError(f"Cache {cache_dir} has manifest version {m.get('version')}; rerun prepare")
+        raise ValueError(f"Cache {cache_dir} has manifest version {m.get('version')}, expected {MANIFEST_VERSION}; "
+                         "rerun python -m starscreen.prepare")
     return m

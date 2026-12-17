@@ -48,12 +48,14 @@ class TrainConfig:
     epochs: int = 40
     steps_per_epoch: int = 200
     batch_size: int = 8
-    patch_size: int = 256
+    patch_size: int = 384  # long enough to hold a good stretch of a bright star's spikes
     lr: float = 1e-3
     weight_decay: float = 1e-4
     base: int = 32
     depth: int = 4
-    pos_fraction: float = 0.5
+    pos_fraction: float = 0.4  # patch centred on a masked pixel (mask chosen uniformly)
+    bright_fraction: float = 0.15  # ... on a bright star's mask region
+    dust_fraction: float = 0.15  # ... on unmasked bright extended emission (hard negatives)
     pos_weight_cap: float = 10.0  # 0 disables BCE pos_weight
     dice_weight: float = 1.0
     threshold: float = 0.5
@@ -173,6 +175,7 @@ def train(cfg: TrainConfig) -> dict:
     train_ds = PatchDataset(
         cfg.cache, split.train_keys, cfg.patch_size, cfg.steps_per_epoch * cfg.batch_size,
         cfg.pos_fraction, seed=cfg.seed, row_range=split.train_rows,
+        bright_fraction=cfg.bright_fraction, dust_fraction=cfg.dust_fraction,
     )
     val_ds = TileDataset(cfg.cache, split.val_keys, cfg.patch_size, row_range=split.val_rows)
     if len(val_ds) == 0:
@@ -267,7 +270,7 @@ def main(argv: list[str] | None = None) -> None:
     for name, typ in [
         ("cache", str), ("out", str), ("epochs", int), ("steps_per_epoch", int), ("batch_size", int),
         ("patch_size", int), ("lr", float), ("weight_decay", float), ("base", int), ("depth", int),
-        ("pos_fraction", float), ("pos_weight_cap", float), ("dice_weight", float), ("threshold", float),
+        ("pos_fraction", float), ("bright_fraction", float), ("dust_fraction", float), ("pos_weight_cap", float), ("dice_weight", float), ("threshold", float),
         ("val_every", int), ("workers", int), ("device", str), ("seed", int),
     ]:
         p.add_argument("--" + name.replace("_", "-"), type=typ, default=getattr(d, name), help=f"default: {getattr(d, name)}")

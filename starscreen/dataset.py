@@ -89,6 +89,8 @@ class _CacheReader:
                 "target": np.load(f"{ep}.target.npy", mmap_mode="r"),
                 "median": np.load(self.cache_dir / "fields" / f"{rec['field']}.median.npy", mmap_mode="r"),
                 "pos": [pos[n] for n in self.target_masks],
+                "bright": pos["_BRIGHT"],
+                "dust": pos["_DUST"],
             }
         return self._open[key]
 
@@ -127,12 +129,20 @@ def row_band(h: int, size: int, row_range: tuple[float, float] | None) -> tuple[
 
 
 class PatchDataset(Dataset):
-    """Random training patches, oversampling the rare mask classes.
+    """Random training patches, steered towards the hard and rare cases.
 
-    With probability ``pos_fraction`` a patch is centred near a positive pixel
-    of a uniformly chosen target channel (so OUTLIER_MASK, at ~0.02% of pixels,
-    is seen as often as PSF_MASK); otherwise it is placed uniformly inside the
-    valid footprint. Patches with less than ``min_valid`` valid pixels are redrawn.
+    Each patch is centred (with jitter) on a pixel drawn from one of:
+
+    - ``pos_fraction``: a positive pixel of a uniformly chosen target mask, so rare
+      masks (OUTLIER_MASK, ~0.02% of pixels) are seen as often as common ones;
+    - ``bright_fraction``: a bright star's mask region (connected PSF/OFFMASK area
+      of at least ``data.BRIGHT_MIN_AREA`` pixels), so long spikes are seen often;
+    - ``dust_fraction``: a hard negative, i.e. bright smooth emission well away from
+      any mask (mostly dust), so extended emission is not masked by default;
+    - otherwise, anywhere in the valid footprint.
+
+    A category with no pixels falls back to the footprint. Patches with less than
+    ``min_valid`` valid pixels are redrawn.
 
     ``row_range=(f0, f1)`` keeps every patch entirely inside that band of rows
     (fractions of the image height). It allows a spatial train/validation split
@@ -148,16 +158,23 @@ class PatchDataset(Dataset):
         keys: list[str],
         patch_size: int = 256,
         length: int = 2000,
-        pos_fraction: float = 0.5,
+        pos_fraction: float = 0.4,
         min_valid: float = 0.3,
         augment: bool = True,
         seed: int = 0,
         row_range: tuple[float, float] | None = None,
+        bright_fraction: float = 0.15,
+        dust_fraction: float = 0.15,
     ):
+        fractions = (pos_fraction, bright_fraction, dust_fraction)
+        if min(fractions) < 0 or sum(fractions) > 1:
+            raise ValueError(f"Sampling fractions must be >= 0 and sum to at most 1, got {fractions}")
         self.reader = _CacheReader(cache_dir, keys)
         self.patch_size = patch_size
         self.length = length
         self.pos_fraction = pos_fraction
+        self.bright_fraction = bright_fraction
+        self.dust_fraction = dust_fraction
         self.min_valid = min_valid
         self.augment = augment
         self.seed = seed
@@ -168,7 +185,7 @@ class PatchDataset(Dataset):
             if h < patch_size or w < patch_size:
                 raise ValueError(f"{r['key']} ({h}x{w}) is smaller than patch_size={patch_size}")
             self.bands.append(row_band(h, patch_size, row_range))
-        self._pos: dict[int, list[np.ndarray]] = {}
+        self._coords: dict[tuple[int, str], list[np.ndarray]] = {}
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -176,23 +193,30 @@ class PatchDataset(Dataset):
     def __len__(self) -> int:
         return self.length
 
-    def _positives(self, i: int) -> list[np.ndarray]:
-        """Positive coords per channel inside the row band, non-empty channels only."""
-        if i not in self._pos:
+    def _in_band(self, i: int, kind: str) -> list[np.ndarray]:
+        """Sampling coords of one kind ("pos", "bright", "dust") inside the row band; empty arrays dropped."""
+        if (i, kind) not in self._coords:
             r0, r1 = self.bands[i]
-            pos = [p[(p[:, 0] >= r0) & (p[:, 0] < r1)] for p in self.reader.arrays(i)["pos"]]
-            self._pos[i] = [p for p in pos if len(p)]
-        return self._pos[i]
+            a = self.reader.arrays(i)[kind]
+            arrays = a if kind == "pos" else [a]
+            self._coords[(i, kind)] = [p[(p[:, 0] >= r0) & (p[:, 0] < r1)] for p in arrays]
+            self._coords[(i, kind)] = [p for p in self._coords[(i, kind)] if len(p)]
+        return self._coords[(i, kind)]
 
     def _origin(self, i: int, rng: np.random.Generator) -> tuple[int, int]:
         rec, P = self.reader.records[i], self.patch_size
         h, w = rec["shape"]
         r0, r1 = self.bands[i]
         ylo, yhi = r0, r1 - P
-        if rng.random() < self.pos_fraction:
-            pos = self._positives(i)
-            if pos:
-                coords = pos[rng.integers(len(pos))]
+        u = rng.random()
+        kind = ("pos" if u < self.pos_fraction
+                else "bright" if u < self.pos_fraction + self.bright_fraction
+                else "dust" if u < self.pos_fraction + self.bright_fraction + self.dust_fraction
+                else None)
+        if kind is not None:
+            groups = self._in_band(i, kind)
+            if groups:
+                coords = groups[rng.integers(len(groups))]
                 cy, cx = coords[rng.integers(len(coords))]
                 return _start(cy, P, ylo, yhi, rng), _start(cx, P, 0, w - P, rng)
         b0, b1, c0, c1 = rec["valid_bbox"]

@@ -99,7 +99,9 @@ def load_epoch(path: Path, stretch: float, mask_file: Path | None, target_masks:
 def group_fields(epochs: list[Epoch]) -> dict[str, list[Epoch]]:
     groups: dict[str, list[Epoch]] = {}
     for e in epochs:
-        groups.setdefault(field_id(e.header), []).append(e)
+        # Same sky position is not enough: other filters or pixel scales share it on a different grid.
+        key = f"{field_id(e.header)}_{e.header['NAXIS1']}x{e.header['NAXIS2']}"
+        groups.setdefault(key, []).append(e)
     for name, members in groups.items():
         for e in members[1:]:
             check_same_grid(members[0].header, e.header, f"field {name}: {e.path.name} vs {members[0].path.name}")

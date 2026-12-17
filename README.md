@@ -1,13 +1,14 @@
 # Starscreen
 
-Learns the hand-made masks used for local pixel infilling of JWST NIRCam mosaics (PSF_MASK, OFFMASK, OUTLIER_MASK), so they can be generated automatically for new fields and the dust emission isolated.
+Learns the hand-made masks used for local pixel infilling of JWST NIRCam mosaics (PSF_MASK, OFFMASK, OUTLIER_MASK, and CV_MASK for galaxies), so they can be generated automatically for new fields and the dust emission isolated.
 
 ## Approach
 
 - **Multi-label, not one-hot.** The masks overlap (30k–130k pixels per image carry two or more), so each mask is its own sigmoid output channel.
-- **CV_MASK and LOWCOV_MASK are not learned.** They are identical across all epochs of a field. LOWCOV pixels are excluded from inputs and loss.
+- **CV_MASK is learned; LOWCOV_MASK is not.** Both are identical across all epochs of a field, but for different reasons. CV_MASK marks galaxies, which do not move. LOWCOV comes from the coverage of the whole time series; its pixels are excluded from inputs and loss.
 - **Input is the raw i2d mosaic, not NO_STARS.** NO_STARS has NaNs where masks are, so it would reveal the answer to the model.
 - **Time series as input.** 4 channels: per-image normalized image (robust asinh), per-field median across epochs, their difference, and a valid flag. Stars are mostly in the median, varying dust in the difference.
+- **Patch sampling steered at hard cases.** 384 px patches; 40% centred on a masked pixel (mask chosen uniformly, so rare masks are seen often), 15% on bright-star regions (connected PSF/OFFMASK areas of at least 2000 px) so long spikes are learned, 15% on hard negatives (bright smooth emission at least 8 px from any mask, mostly dust), the rest anywhere.
 - **Leave-one-field-out validation.** Epochs of one field share the same sky, so validating on held-out epochs of a training field would overstate performance on new fields.
 
 ## Usage
