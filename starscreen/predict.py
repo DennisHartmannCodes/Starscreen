@@ -265,8 +265,14 @@ def predict(
     device: str = "auto",
     with_probs: bool = True,
     overwrite: bool = False,
+    per_epoch: bool = False,
 ) -> list[dict]:
-    """Predict every epoch in ``inputs`` and write one FITS each. Returns per-epoch results."""
+    """Predict every epoch in ``inputs`` and write one FITS each. Returns per-epoch results.
+
+    ``per_epoch`` treats each epoch as its own field (median = image, difference = 0).
+    Use it for models trained on single-epoch fields, which never saw a real
+    difference channel.
+    """
     dev = pick_device(device)
     model, ckpt = load_model(checkpoint, dev)
     names, stretch = ckpt["target_masks"], ckpt["stretch"]
@@ -280,8 +286,9 @@ def predict(
     log.info("%d i2d mosaic(s); model %s (epoch %s) on %s", len(paths), checkpoint, ckpt.get("epoch"), dev)
     epochs = [load_epoch(p, stretch, masks.get(epoch_key(p) or ""), names) for p in paths]
     results = []
-    for field, members in group_fields(epochs).items():
-        if len(members) == 1:
+    groups = {e.name: [e] for e in epochs} if per_epoch else group_fields(epochs)
+    for field, members in groups.items():
+        if len(members) == 1 and not per_epoch:
             log.warning("Field %s: only one epoch given, so the difference channel is zero. "
                         "Pass every epoch of the field together.", field)
         median = field_median([e.image for e in members])
@@ -316,11 +323,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--device", default="auto")
     p.add_argument("--no-probs", action="store_true", help="omit the PROB_* float extensions (smaller files)")
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--per-epoch", action="store_true",
+                   help="treat each epoch as its own field (no time-series median); for models trained on single epochs")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     results = predict(args.checkpoint, args.inputs, args.out, args.masks, args.threshold, args.overlap,
-                      args.batch_size, args.tta, args.device, not args.no_probs, args.overwrite)
+                      args.batch_size, args.tta, args.device, not args.no_probs, args.overwrite, args.per_epoch)
     for r in results:
         frac = ", ".join(f"{n.removesuffix('_MASK')} {f:.2%}" for n, f in r["masked_fraction"].items())
         print(f"\n{r['epoch']} ({r['field']}) -> {r['output']}\n  masked: {frac}")

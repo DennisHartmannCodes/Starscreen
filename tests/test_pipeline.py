@@ -290,3 +290,19 @@ def test_predict_writes_fits_on_input_grid(cache, tmp_path):
 
     with pytest.raises(FileExistsError):
         predict_main([s["run_dir"] + "/best.pt", str(i2d_dir), "--out", str(pred_dir), "--device", "cpu"])
+
+
+def test_predict_per_epoch_ignores_other_epochs(cache, tmp_path):
+    from pathlib import Path
+
+    from starscreen.predict import predict
+    from starscreen.train import TrainConfig, train
+
+    out, m = cache
+    s = train(TrainConfig(cache=str(out), out=str(tmp_path / "runs"), holdout_rows=0.4, epochs=1, steps_per_epoch=1,
+                          batch_size=2, patch_size=32, base=8, depth=2, workers=0, device="cpu"))
+    i2d_dir = Path(m["epochs"][0]["i2d_path"]).parent
+    res = predict(s["run_dir"] + "/best.pt", [i2d_dir], tmp_path / "pe", device="cpu", per_epoch=True)
+    assert len(res) == 4 and len({r["field"] for r in res}) == 4
+    with fits.open(res[0]["output"]) as h:
+        assert h[0].header["NFLDEPO"] == 1
