@@ -20,6 +20,15 @@ prediction is scored against the hand-made masks. Without it, LOWCOV cannot be
 reproduced (it is built from the whole time series, not one i2d), so masks are
 predicted wherever the input is finite; predictions in low-coverage areas the
 model never trained on are less reliable.
+
+Variability filter (on by default for CV_MASK, the galaxy mask): galaxies do not
+change between epochs, dust does. With at least ``--min-var-epochs`` epochs of a
+field, each connected CV_MASK region is removed unless at least a quarter of its
+pixels change between epochs by less than ``--variability-cut`` times the field's
+typical (background) change. Change is measured relative to noise plus 5% of the brightness, so
+bright static galaxies are not penalised. PROB_* extensions stay unfiltered.
+Not applied to PSF_MASK or OFFMASK: spikes rotate between epochs as the
+telescope's position angle changes, so real stars would look variable.
 """
 
 from __future__ import annotations
@@ -34,6 +43,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from astropy.io import fits
+from scipy import ndimage
 
 from .data import _celestial_wcs, check_same_grid, epoch_key, field_id, robust_asinh
 from .dataset import make_input
@@ -51,6 +61,67 @@ class Epoch:
     valid: np.ndarray
     truth: dict[str, np.ndarray] | None = None
     lowcov_from: str | None = None
+    z: np.ndarray | None = None  # float16, (sci - median) / pixel noise, for the variability filter
+
+
+VAR_SYSTEMATIC = 0.05  # fractional change treated as non-variable (alignment, PSF, calibration)
+# A region is scored by this percentile of its pixels' scatter. Mask regions are drawn generously
+# around galaxies, often over varying dust; a low percentile asks "does it contain a static core?".
+VAR_PERCENTILE = 25
+
+
+def noise_scaled(sci: np.ndarray) -> np.ndarray:
+    """(sci - median) / pixel noise, the noise estimated from neighbouring-pixel differences.
+
+    Differences between neighbours ignore large-scale structure (dust, galaxies), so
+    this measures the pixel noise even in crowded or dusty fields.
+    """
+    finite = sci[np.isfinite(sci)]
+    med = float(np.median(finite[:: max(1, finite.size // 2_000_000)]))
+    d = (sci[:, 1:] - sci[:, :-1])
+    d = d[np.isfinite(d)]
+    d = d[:: max(1, d.size // 2_000_000)]
+    sigma = 1.4826 * float(np.median(np.abs(d - np.median(d)))) / np.sqrt(2)
+    return ((sci - med) / (sigma if sigma > 0 else 1.0)).astype(np.float16)
+
+
+def temporal_scatter(zs: list[np.ndarray], rows: int = 256) -> np.ndarray:
+    """Per-pixel change between epochs, in units of the field's typical (background) change.
+
+    Robust scatter across epochs (MAD), divided by sqrt(1 + (VAR_SYSTEMATIC * level)^2)
+    so a bright pixel may change by a few percent without counting as variable, then
+    normalised by its median over the field (mostly background), so ~1 means "as
+    stable as empty sky". NaN where fewer than two epochs have data.
+    """
+    import warnings
+
+    out = np.empty(zs[0].shape, np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for r in range(0, out.shape[0], rows):
+            block = np.stack([z[r : r + rows].astype(np.float32) for z in zs])
+            level = np.nanmedian(block, axis=0)
+            mad = 1.4826 * np.nanmedian(np.abs(block - level), axis=0)
+            mad[np.isfinite(block).sum(0) < 2] = np.nan
+            out[r : r + rows] = mad / np.sqrt(1 + (VAR_SYSTEMATIC * level) ** 2)
+        baseline = np.nanmedian(out[::4, ::4])
+    return out / baseline if baseline > 0 else out
+
+
+def drop_variable_regions(mask: np.ndarray, scatter: np.ndarray, cut: float) -> tuple[np.ndarray, int]:
+    """Remove connected regions of ``mask`` whose VAR_PERCENTILE-th percentile of temporal scatter is >= ``cut``.
+
+    I.e. a region survives if at least a quarter of it is stable: a galaxy with a generous
+    outline over varying dust keeps its static core, a patch of dust varies throughout.
+    """
+    labels, n = ndimage.label(mask)
+    if n == 0:
+        return mask, 0
+    idx = np.arange(1, n + 1)
+    region_scatter = np.asarray(ndimage.labeled_comprehension(
+        np.nan_to_num(scatter, nan=0.0), labels, idx, lambda v: np.percentile(v, VAR_PERCENTILE), float, 0.0))
+    drop = idx[region_scatter >= cut]
+    return mask & ~np.isin(labels, drop), len(drop)
 
 
 def find_inputs(inputs: list[str | Path]) -> list[Path]:
@@ -93,7 +164,8 @@ def load_epoch(path: Path, stretch: float, mask_file: Path | None, target_masks:
     image, _ = robust_asinh(sci, valid, stretch)
     # Training stored normalized images as float16; match that rounding.
     image = image.astype(np.float16).astype(np.float32)
-    return Epoch(epoch_key(path) or path.stem.removesuffix("_i2d"), path, header, image, valid, truth, lowcov_from)
+    return Epoch(epoch_key(path) or path.stem.removesuffix("_i2d"), path, header, image, valid, truth, lowcov_from,
+                 z=noise_scaled(np.where(valid, sci, np.nan)))
 
 
 def group_fields(epochs: list[Epoch]) -> dict[str, list[Epoch]]:
@@ -204,6 +276,7 @@ def write_fits(
     path: Path,
     epoch: Epoch,
     probs: np.ndarray,
+    binary: dict[str, np.ndarray],
     thresholds: dict[str, float],
     names: list[str],
     meta: dict,
@@ -221,6 +294,10 @@ def write_fits(
     ph["NFLDEPO"] = (meta["field_epochs"], "epochs in field median")
     ph["TTA"] = (meta["tta"], "8-fold rotation/flip test-time augmentation")
     ph["LOWCOV"] = epoch.lowcov_from or "none"
+    ph["VARCUT"] = (meta.get("variability_cut") or 0.0, "variability filter cut (0 = off)")
+    ph["VARMASKS"] = (",".join(meta.get("variability_masks") or []) or "none", "masks filtered by variability")
+    for n, k in (meta.get("dropped") or {}).items():
+        ph[f"VARDRP{names.index(n) + 1}"] = (k, f"{n} regions removed as variable")
     for i, n in enumerate(names):
         ph[f"THRESH{i + 1}"] = (thresholds[n], f"{n} probability threshold")
     for k in ("CRVAL1", "CRVAL2"):
@@ -228,7 +305,7 @@ def write_fits(
 
     hdus = [primary]
     for c, n in enumerate(names):
-        hdus.append(fits.ImageHDU((probs[c] > thresholds[n]).astype(np.uint8), header=wcs_header, name=n))
+        hdus.append(fits.ImageHDU(binary[n].astype(np.uint8), header=wcs_header, name=n))
     hdus.append(fits.ImageHDU(epoch.valid.astype(np.uint8), header=wcs_header, name="VALID"))
     if with_probs:
         for c, n in enumerate(names):
@@ -268,16 +345,26 @@ def predict(
     with_probs: bool = True,
     overwrite: bool = False,
     per_epoch: bool = False,
+    variability_cut: float | None = 2.0,
+    variability_masks: tuple[str, ...] = ("CV_MASK",),
+    min_var_epochs: int = 5,
 ) -> list[dict]:
     """Predict every epoch in ``inputs`` and write one FITS each. Returns per-epoch results.
 
     ``per_epoch`` treats each epoch as its own field (median = image, difference = 0).
     Use it for models trained on single-epoch fields, which never saw a real
     difference channel.
+
+    ``variability_cut`` (None or 0 disables) removes connected regions of
+    ``variability_masks`` that change between epochs, for fields with at least
+    ``min_var_epochs`` epochs; see the module docstring.
     """
     dev = pick_device(device)
     model, ckpt = load_model(checkpoint, dev)
     names, stretch = ckpt["target_masks"], ckpt["stretch"]
+    unknown = [m for m in variability_masks if m not in names]
+    if unknown:
+        raise ValueError(f"Variability masks {unknown} are not outputs of this model: {names}")
     patch = ckpt["config"]["patch_size"]
     thr = parse_thresholds(thresholds, names, ckpt["config"].get("threshold", 0.5))
     out_dir = Path(out_dir)
@@ -294,20 +381,34 @@ def predict(
             log.warning("Field %s: only one epoch given, so the difference channel is zero. "
                         "Pass every epoch of the field together.", field)
         median = field_median([e.image for e in members])
+        scatter = None
+        if variability_cut and len(members) >= min_var_epochs:
+            scatter = temporal_scatter([e.z for e in members])
+        elif variability_cut and not per_epoch:
+            log.warning("Field %s: %d epoch(s), fewer than %d; variability filter skipped",
+                        field, len(members), min_var_epochs)
         for e in members:
             out_path = out_dir / f"{e.name}_predmask.fits"
             if out_path.exists() and not overwrite:
                 raise FileExistsError(f"{out_path} exists; pass --overwrite")
             probs = predict_probs(model, e.image, median, e.valid, patch, overlap, batch_size, dev, tta)
-            meta = {"checkpoint": checkpoint, "model_epoch": ckpt.get("epoch", -1), "field_epochs": len(members), "tta": tta}
-            write_fits(out_path, e, probs, thr, names, meta, with_probs)
+            binary = {n: probs[c] > thr[n] for c, n in enumerate(names)}
+            dropped = {}
+            if scatter is not None:
+                for n in variability_masks:
+                    binary[n], dropped[n] = drop_variable_regions(binary[n], scatter, variability_cut)
+            meta = {"checkpoint": checkpoint, "model_epoch": ckpt.get("epoch", -1), "field_epochs": len(members),
+                    "tta": tta, "variability_cut": variability_cut if scatter is not None else 0.0,
+                    "variability_masks": list(variability_masks) if scatter is not None else [], "dropped": dropped}
+            write_fits(out_path, e, probs, binary, thr, names, meta, with_probs)
             res = {"epoch": e.name, "field": field, "output": str(out_path),
-                   "masked_fraction": {n: float((probs[c] > thr[n])[e.valid].mean()) for c, n in enumerate(names)}}
+                   "masked_fraction": {n: float(binary[n][e.valid].mean()) for n in names},
+                   "variable_regions_removed": dropped}
             if e.truth is not None:
-                res["score"] = {n: score(probs[c] > thr[n], e.truth[n], e.valid) for c, n in enumerate(names)}
+                res["score"] = {n: score(binary[n], e.truth[n], e.valid) for n in names}
             results.append(res)
             log.info("%s -> %s", e.name, out_path)
-        del median
+        del median, scatter
     return results
 
 
@@ -327,14 +428,23 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--per-epoch", action="store_true",
                    help="treat each epoch as its own field (no time-series median); for models trained on single epochs")
+    p.add_argument("--variability-cut", type=float, default=2.0,
+                   help="remove galaxy-mask regions changing more than this times the field background between epochs "
+                        "(default: 2.0; 0 disables)")
+    p.add_argument("--variability-mask", action="append", metavar="MASK",
+                   help="mask to filter by variability (repeatable; default: CV_MASK)")
+    p.add_argument("--min-var-epochs", type=int, default=5, help="fewest epochs for the variability filter (default: 5)")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     results = predict(args.checkpoint, args.inputs, args.out, args.masks, args.threshold, args.overlap,
-                      args.batch_size, args.tta, args.device, not args.no_probs, args.overwrite, args.per_epoch)
+                      args.batch_size, args.tta, args.device, not args.no_probs, args.overwrite, args.per_epoch,
+                      args.variability_cut, tuple(args.variability_mask or ["CV_MASK"]), args.min_var_epochs)
     for r in results:
         frac = ", ".join(f"{n.removesuffix('_MASK')} {f:.2%}" for n, f in r["masked_fraction"].items())
         print(f"\n{r['epoch']} ({r['field']}) -> {r['output']}\n  masked: {frac}")
+        if r["variable_regions_removed"]:
+            print("  removed as variable: " + ", ".join(f"{n} {k} regions" for n, k in r["variable_regions_removed"].items()))
         for n, s in r.get("score", {}).items():
             f1 = "n/a" if math.isnan(s["f1"]) else f"{s['f1']:.3f}"
             print(f"  vs hand mask {n}: F1 {f1}  P {s['precision']:.3f}  R {s['recall']:.3f}")

@@ -374,3 +374,53 @@ def test_group_fields_separates_grids_at_same_position():
 
     groups = group_fields([ep("a", 64), ep("b", 64), ep("c", 128)])
     assert sorted(len(g) for g in groups.values()) == [1, 2]
+
+
+def test_temporal_scatter_flags_varying_not_bright_static():
+    from starscreen.predict import drop_variable_regions, noise_scaled, temporal_scatter
+
+    rng = np.random.default_rng(5)
+    n, H, W = 8, 80, 80
+    zs = []
+    for t in range(n):
+        img = rng.normal(0, 1.0, (H, W)).astype(np.float32)
+        img[10:20, 10:20] += 500 * (1 + 0.02 * rng.normal())  # bright static "galaxy", ~2% calibration jitter
+        img[50:60, 50:60] += 30 * (t % 2)  # "dust" switching on and off
+        zs.append(noise_scaled(img))
+    sc = temporal_scatter(zs)
+    assert np.median(sc[30:45, 30:45]) == pytest.approx(1.0, abs=0.3)  # empty sky ~1
+    assert np.median(sc[10:20, 10:20]) < 2.0  # bright but static: not variable
+    assert np.median(sc[50:60, 50:60]) > 5.0  # varying
+
+    mask = np.zeros((H, W), bool)
+    mask[10:20, 10:20] = True
+    mask[50:60, 50:60] = True
+    kept, dropped = drop_variable_regions(mask, sc, 2.0)
+    assert dropped == 1 and kept[15, 15] and not kept[55, 55]
+    # a static galaxy with a generous outline over varying surroundings is kept
+    halo = np.zeros((H, W), bool)
+    halo[8:22, 8:22] = True  # 196 px, of which the static 100 px core is about half
+    halo[50:60, 50:60] = False
+    assert drop_variable_regions(halo, sc, 2.0)[1] == 0
+    assert drop_variable_regions(np.zeros((H, W), bool), sc, 2.0)[1] == 0
+
+
+def test_variability_filter_skipped_with_few_epochs(cache, tmp_path):
+    from pathlib import Path
+
+    from starscreen.predict import predict
+    from starscreen.train import TrainConfig, train
+
+    out, m = cache
+    s = train(TrainConfig(cache=str(out), out=str(tmp_path / "runs"), holdout_rows=0.4, epochs=1, steps_per_epoch=1,
+                          batch_size=2, patch_size=32, base=8, depth=2, workers=0, device="cpu"))
+    i2d_dir = Path(m["epochs"][0]["i2d_path"]).parent
+    res = predict(s["run_dir"] + "/best.pt", [i2d_dir], tmp_path / "p", device="cpu")  # 2 epochs per field < 5
+    assert all(r["variable_regions_removed"] == {} for r in res)
+    with fits.open(res[0]["output"]) as h:
+        assert h[0].header["VARCUT"] == 0.0
+    res = predict(s["run_dir"] + "/best.pt", [i2d_dir], tmp_path / "p2", device="cpu", min_var_epochs=2)
+    with fits.open(res[0]["output"]) as h:
+        assert h[0].header["VARCUT"] == 2.0 and "VARDRP4" in h[0].header  # CV_MASK is the 4th mask
+    with pytest.raises(ValueError, match="not outputs"):
+        predict(s["run_dir"] + "/best.pt", [i2d_dir], tmp_path / "p3", device="cpu", variability_masks=("NOPE",))
