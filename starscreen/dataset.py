@@ -48,6 +48,9 @@ def leave_one_field_out(cache_dir: str | Path) -> list[Fold]:
     ]
 
 
+N_LW = 4  # LW channels come first; any after them are SW
+
+
 def _channels(img, med, valid):
     img = np.asarray(img, dtype=np.float32)
     med = np.asarray(med, dtype=np.float32)
@@ -166,6 +169,12 @@ class PatchDataset(Dataset):
     (fractions of the image height). It allows a spatial train/validation split
     when there are too few fields to hold one out.
 
+    With SW channels in the cache, ``sw_dropout`` is the chance a patch loses all
+    of them and ``sw_gap`` the chance it loses them in one strip 16-96 px wide, at most
+    half the patch (as in a detector gap). Dropped SW pixels look like missing SW data
+    (all four channels 0), so the model learns to fall back on LW alone instead
+    of relying on SW, and has seen SW gaps before meeting them in new mosaics.
+
     Sampling is deterministic given ``seed``, the index and the epoch number:
     call :meth:`set_epoch` before each training epoch to get fresh patches.
     """
@@ -183,7 +192,11 @@ class PatchDataset(Dataset):
         row_range: tuple[float, float] | None = None,
         bright_fraction: float = 0.15,
         dust_fraction: float = 0.15,
+        sw_dropout: float = 0.0,
+        sw_gap: float = 0.0,
     ):
+        if not (0 <= sw_dropout <= 1 and 0 <= sw_gap <= 1):
+            raise ValueError(f"sw_dropout and sw_gap must be between 0 and 1, got {sw_dropout}, {sw_gap}")
         fractions = (pos_fraction, bright_fraction, dust_fraction)
         if min(fractions) < 0 or sum(fractions) > 1:
             raise ValueError(f"Sampling fractions must be >= 0 and sum to at most 1, got {fractions}")
@@ -194,6 +207,8 @@ class PatchDataset(Dataset):
         self.bright_fraction = bright_fraction
         self.dust_fraction = dust_fraction
         self.min_valid = min_valid
+        self.sw_dropout = sw_dropout if self.reader.has_sw else 0.0
+        self.sw_gap = sw_gap if self.reader.has_sw else 0.0
         self.augment = augment
         self.seed = seed
         self.epoch = 0
@@ -248,6 +263,14 @@ class PatchDataset(Dataset):
             x, y, valid = self.reader.sample(i, y0, x0, self.patch_size)
             if valid.mean() >= self.min_valid:
                 break
+        if self.sw_dropout or self.sw_gap:
+            x = x.copy()
+            if rng.random() < self.sw_dropout:
+                x[N_LW:] = 0.0
+            elif rng.random() < self.sw_gap:
+                width = min(int(rng.integers(16, 97)), x.shape[2] // 2)  # a gap, never the whole patch
+                c0 = int(rng.integers(0, max(1, x.shape[2] - width + 1)))
+                x[N_LW:, :, c0 : c0 + width] = 0.0
         if self.augment:
             k = int(rng.integers(4))
             x, y, valid = (np.rot90(a, k, axes=(1, 2)) for a in (x, y, valid))

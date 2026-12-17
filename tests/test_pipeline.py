@@ -493,6 +493,25 @@ def test_sw_channels_train_and_predict(tmp_path):
     assert x.shape == (8, 32, 32)
     assert (x[7] <= x[3]).all()  # SW valid only where LW valid
 
+    def sw_kinds(**kw):
+        d = PatchDataset(out, keys, patch_size=32, length=200, pos_fraction=1.0, bright_fraction=0, dust_fraction=0,
+                         augment=False, **kw)
+        kinds = []
+        for i in range(len(d)):
+            xs, _, _ = d[i]
+            cols = (xs[7] > 0).any(0)
+            had = (xs[3] > 0).any(0)
+            kinds.append("none" if not (xs[7] > 0).any() else "strip" if (had & ~cols).any() else "full")
+            assert (xs[4:7][:, xs[7] == 0] == 0).all()  # dropped pixels look like missing SW
+        return kinds
+
+    k = sw_kinds(sw_dropout=0.5, sw_gap=0.0)
+    assert 60 < k.count("none") < 140
+    k = sw_kinds(sw_dropout=0.0, sw_gap=1.0)
+    assert k.count("none") == 0 and k.count("strip") > 150
+    k = sw_kinds()
+    assert k.count("none") == 0  # off by default in the dataset
+
     s = train(TrainConfig(cache=str(out), out=str(tmp_path / "runs"), holdout_rows=0.4, epochs=1, steps_per_epoch=2,
                           batch_size=2, patch_size=32, base=8, depth=2, workers=0, device="cpu"))
     ckpt_path = s["run_dir"] + "/best.pt"
