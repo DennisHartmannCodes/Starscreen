@@ -46,8 +46,7 @@ Local outputs:
 - `data/cache` (F444W only), `data/cache_sw` (with F200W)
 - `data/sw` (training F200W registered), `data/sw_maki` (30 Maki F200W registered, modules A and B)
 - `data/maki_modB_lw` (symlinks to the Maki F444W module B mosaics, so predict doesn't pick up F200W)
-- `data/predictions/maki_modB` (v2), `maki_modB_v3sw`, `maki_modB_v4swdrop`
-- `data/predictions/maki_modA` (14 GB, from the first model before CV_MASK was learned; stale, can be deleted or rerun)
+- `data/predictions/maki_modB` (v2), `maki_modB_v3sw`, `maki_modB_v4swdrop`. There are no module A predictions; the old ones (first model, no CV_MASK) were deleted.
 
 ## Models (`runs/`, all trained with `--holdout-rows 0.2 --epochs 15 --steps-per-epoch 200`, about 13 min each)
 
@@ -78,4 +77,4 @@ The held-out rows are from the one training image, so these scores are optimisti
 4. Compare an F444W-only model against an F200W-with-dropout model per fold and per mask. Multi-epoch fields also give the model a real difference channel for the first time; so far it has only seen a zero difference. Watch whether dust false positives drop.
 5. Re-run the Maki checks (notebook; galaxy recovery and dust away from bright stars) and update the README Status.
 
-Other open items: hand-mask one or two Maki epochs so predictions there can be scored; rerun module A with the current model.
+Other open items: hand-mask one or two Maki epochs so predictions there can be scored; run module A with the current model.
