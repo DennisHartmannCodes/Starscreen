@@ -1,0 +1,292 @@
+import json
+
+import numpy as np
+import pytest
+import torch
+from astropy.io import fits
+
+from starscreen import (
+    TARGET_MASKS,
+    PatchDataset,
+    TileDataset,
+    leave_one_field_out,
+    masked_bce_dice,
+    pos_weight,
+    prepare_dataset,
+)
+from starscreen.data import epoch_key
+
+H, W = 96, 112
+
+
+def _header(ra, dec):
+    h = fits.Header()
+    h.update(CTYPE1="RA---TAN", CTYPE2="DEC--TAN", CRVAL1=ra, CRVAL2=dec, CRPIX1=W / 2, CRPIX2=H / 2,
+             CDELT1=1.6666666666666e-05, CDELT2=1.6666666666666e-05, CUNIT1="deg", CUNIT2="deg")
+    return h
+
+
+def _write_epoch(mask_dir, i2d_dir, obs, ra, dec, rng, shift_grid=False):
+    key = f"mosaic_{obs}_F444W_modB_pixscale60"
+    hdr = _header(ra, dec)
+    sci = rng.normal(0.4, 0.01, (H, W)).astype(np.float32)
+    sci[:, :8] = np.nan  # off-footprint strip
+    stars = np.zeros((H, W), bool)
+    for y, x in rng.integers(10, [H - 10, W - 10], size=(5, 2)):
+        sci[y - 2 : y + 3, x - 2 : x + 3] += 5.0
+        stars[y - 3 : y + 4, x - 3 : x + 4] = True
+    lowcov = np.zeros((H, W), bool)
+    lowcov[-6:] = True
+    masks = {
+        "CV_MASK": np.zeros((H, W), bool),
+        "PSF_MASK": stars,
+        "OFFMASK": np.roll(stars, 2, axis=1),  # overlaps PSF_MASK, as in the real data
+        "OUTLIER_MASK": np.zeros((H, W), bool),
+        "LOWCOV_MASK": lowcov,
+    }
+    masks["OUTLIER_MASK"][40, 50] = True
+    hdus = [fits.PrimaryHDU(np.nan_to_num(sci).astype(np.float64), header=hdr)]
+    hdus[0].header["EXTNAME"] = "NO_STARS"
+    hdus += [fits.ImageHDU(m.astype(np.uint8), header=hdr, name=n) for n, m in masks.items()]
+    fits.HDUList(hdus).writeto(mask_dir / f"{key}_infill_v13.fits")
+
+    sci_hdr = _header(ra, dec)
+    if shift_grid:
+        sci_hdr["CRPIX1"] += 3
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(sci, header=sci_hdr, name="SCI")]).writeto(i2d_dir / f"{key}_i2d.fits")
+    return key
+
+
+@pytest.fixture
+def cache(tmp_path):
+    rng = np.random.default_rng(0)
+    mask_dir, i2d_dir = tmp_path / "masks", tmp_path / "i2d" / "nested"
+    mask_dir.mkdir()
+    i2d_dir.mkdir(parents=True)
+    for obs, (ra, dec) in zip(["01000001001", "01000002001", "02000001001", "02000002001"],
+                              [(10.0, 20.0), (10.0, 20.0), (150.0, -30.0), (150.0, -30.0)]):
+        _write_epoch(mask_dir, i2d_dir, obs, ra, dec, rng)
+    # a mask file with no i2d is reported, not fatal
+    fits.HDUList([fits.PrimaryHDU(np.zeros((2, 2)), header=_header(0, 0))]).writeto(
+        mask_dir / "mosaic_09000001001_F444W_modB_pixscale60_infill_v13.fits")
+    out = tmp_path / "cache"
+    manifest = prepare_dataset(mask_dir, [tmp_path / "i2d"], out)
+    return out, manifest
+
+
+def test_epoch_key():
+    assert epoch_key("mosaic_05451005001_F444W_modB_pixscale60_infill_v13.fits") == "mosaic_05451005001_F444W_modB_pixscale60"
+    assert epoch_key("/x/mosaic_05451005001_F444W_modB_pixscale60_i2d.fits") == "mosaic_05451005001_F444W_modB_pixscale60"
+    assert epoch_key("infill_1.fits") is None
+
+
+def test_manifest_groups_fields(cache):
+    out, m = cache
+    assert len(m["epochs"]) == 4
+    assert sorted(len(v) for v in m["fields"].values()) == [2, 2]
+    assert m["missing_i2d"] == ["mosaic_09000001001_F444W_modB_pixscale60"]
+    for e in m["epochs"]:
+        assert e["positives"]["PSF_MASK"] > 0
+        assert e["n_valid"] < H * W  # NaN strip and LOWCOV rows excluded
+    json.loads((out / "manifest.json").read_text())
+
+
+def test_field_median_is_nanmedian_of_epochs(cache):
+    out, m = cache
+    field, keys = next(iter(m["fields"].items()))
+    imgs = np.stack([np.load(out / "epochs" / f"{k}.image.npy").astype(np.float32) for k in keys])
+    med = np.load(out / "fields" / f"{field}.median.npy").astype(np.float32)
+    with pytest.warns(RuntimeWarning, match="All-NaN"):
+        expected = np.nanmedian(imgs, 0)
+    np.testing.assert_allclose(med, expected, atol=1e-2, equal_nan=True)
+
+
+def test_folds_hold_out_whole_fields(cache):
+    out, m = cache
+    folds = leave_one_field_out(out)
+    assert len(folds) == 2
+    for f in folds:
+        assert set(f.test_keys) == set(m["fields"][f.test_field])
+        assert not set(f.train_keys) & set(f.test_keys)
+
+
+def test_patch_dataset_shapes_and_determinism(cache):
+    out, m = cache
+    keys = [e["key"] for e in m["epochs"]]
+    ds = PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0, min_valid=0.5)
+    x, y, v = ds[0]
+    assert x.shape == (4, 32, 32) and y.shape == (len(TARGET_MASKS), 32, 32) and v.shape == (1, 32, 32)
+    assert torch.isfinite(x).all()
+    assert (x[:3][v.expand(3, -1, -1) == 0] == 0).all()
+    assert all(torch.equal(a, b) for a, b in zip(ds[3], ds[3]))
+    ds.set_epoch(1)
+    assert not torch.equal(ds[3][0], PatchDataset(out, keys, patch_size=32, length=20, pos_fraction=1.0)[3][0])
+    # positive oversampling actually finds masks
+    assert sum(ds[i][1].sum() > 0 for i in range(20)) >= 15
+
+
+def test_tile_dataset_covers_valid_region(cache):
+    out, m = cache
+    key = m["epochs"][0]["key"]
+    ds = TileDataset(out, [key], patch_size=32)
+    covered = np.zeros((H, W), bool)
+    for k, y0, x0 in ds.tiles:
+        covered[y0 : y0 + 32, x0 : x0 + 32] = True
+    valid = np.load(out / "epochs" / f"{key}.valid.npy")
+    assert covered[valid].all()
+    x, y, v = ds[0]
+    assert x.shape == (4, 32, 32)
+
+
+def test_loss_and_dataloader(cache):
+    out, m = cache
+    keys = [e["key"] for e in m["epochs"]]
+    ds = PatchDataset(out, keys, patch_size=32, length=8)
+    x, y, v = next(iter(torch.utils.data.DataLoader(ds, batch_size=4, num_workers=2)))
+    logits = torch.zeros_like(y, requires_grad=True)
+    loss = masked_bce_dice(logits, y, v, pos_weight=pos_weight(out, keys))
+    loss.backward()
+    assert torch.isfinite(loss) and logits.grad is not None
+    # pixels outside `valid` do not affect the loss
+    y2 = y.clone()
+    y2[v.expand_as(y) == 0] = 1 - y2[v.expand_as(y) == 0]
+    assert torch.allclose(loss, masked_bce_dice(logits, y2, v, pos_weight=pos_weight(out, keys)))
+
+
+def test_grid_mismatch_is_rejected(tmp_path):
+    mask_dir, i2d_dir = tmp_path / "m", tmp_path / "i"
+    mask_dir.mkdir()
+    i2d_dir.mkdir()
+    _write_epoch(mask_dir, i2d_dir, "03000001001", 1.0, 2.0, np.random.default_rng(1), shift_grid=True)
+    with pytest.raises(ValueError, match="different pixel grids"):
+        prepare_dataset(mask_dir, [i2d_dir], tmp_path / "c")
+
+
+def test_unet_handles_any_input_size():
+    from starscreen import UNet
+
+    model = UNet(in_channels=4, out_channels=3, base=8, depth=3)
+    for h, w in [(32, 32), (37, 50)]:
+        out = model(torch.zeros(2, 4, h, w))
+        assert out.shape == (2, 3, h, w)
+    # head bias starts at the rare-class prior
+    assert torch.sigmoid(model(torch.zeros(1, 4, 16, 16))).mean() < 0.1
+
+
+def test_row_range_keeps_train_and_val_apart(cache):
+    out, m = cache
+    keys = [e["key"] for e in m["epochs"]]
+    cut = round(0.6 * H)
+    train_ds = PatchDataset(out, keys, patch_size=32, length=200, row_range=(0, 0.6))
+    rows = []
+    orig = train_ds.reader.sample
+    train_ds.reader.sample = lambda i, y0, x0, s: rows.append(y0) or orig(i, y0, x0, s)
+    for i in range(200):
+        train_ds[i]
+    assert max(rows) + 32 <= cut
+    val_ds = TileDataset(out, keys, patch_size=32, row_range=(0.6, 1.0))
+    assert len(val_ds) > 0 and min(y for _, y, _ in val_ds.tiles) >= cut
+    with pytest.raises(ValueError, match="narrower"):
+        PatchDataset(out, keys, patch_size=64, row_range=(0.6, 1.0))
+
+
+def test_training_runs_all_folds_and_reloads(cache, tmp_path):
+    from starscreen.train import TrainConfig, load_model, train, train_all_folds
+
+    out, m = cache
+    cfg = TrainConfig(cache=str(out), out=str(tmp_path / "runs"), epochs=2, steps_per_epoch=3, batch_size=2,
+                      patch_size=32, base=8, depth=2, workers=0, device="cpu")
+    s = train_all_folds(cfg)
+    assert len(s["folds"]) == 2
+    for fold in s["folds"]:
+        assert (tmp_path / "runs" / fold["run"] / "best.pt").exists()
+        lines = (tmp_path / "runs" / fold["run"] / "metrics.jsonl").read_text().splitlines()
+        assert len(lines) == 2
+    assert (tmp_path / "runs" / "cv_summary.json").exists()
+
+    s = train(TrainConfig(**{**cfg.__dict__, "holdout_rows": 0.4}))
+    model, ckpt = load_model(s["run_dir"] + "/best.pt")
+    assert ckpt["split"]["val_rows"] == [0.6, 1.0] or ckpt["split"]["val_rows"] == (0.6, 1.0)
+    assert model(torch.zeros(1, 4, 32, 32)).shape == (1, 3, 32, 32)
+
+    with pytest.raises(ValueError, match="Unknown field"):
+        train(TrainConfig(**{**cfg.__dict__, "test_field": "nope"}))
+
+
+class _Pointwise(torch.nn.Module):
+    """1x1 conv: output at a pixel depends only on that pixel, so tiling must be exact."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.head = torch.nn.Conv2d(4, 3, 1)
+
+    def forward(self, x):
+        return self.head(x)
+
+
+@pytest.mark.parametrize("tta", [False, True])
+def test_tiled_prediction_has_no_seams(tta):
+    from starscreen.dataset import make_input
+    from starscreen.predict import predict_probs
+
+    rng = np.random.default_rng(0)
+    image = rng.normal(size=(70, 90)).astype(np.float32)
+    median = rng.normal(size=(70, 90)).astype(np.float32)
+    valid = np.ones((70, 90), bool)
+    valid[:, :5] = False
+    model = _Pointwise()
+    tiled = predict_probs(model, image, median, valid, patch_size=32, overlap=8, batch_size=3, tta=tta)
+    x, v = make_input(image, median, valid)
+    whole = torch.sigmoid(model(torch.from_numpy(x)[None]))[0].detach().numpy()
+    whole[:, ~v] = 0
+    np.testing.assert_allclose(tiled, whole, atol=1e-5)
+
+
+def test_parse_thresholds():
+    from starscreen.predict import parse_thresholds
+
+    names = list(TARGET_MASKS)
+    assert parse_thresholds(None, names, 0.5) == dict.fromkeys(names, 0.5)
+    t = parse_thresholds(["0.4", "PSF_MASK=0.3"], names, 0.5)
+    assert t["PSF_MASK"] == 0.3 and t["OFFMASK"] == 0.4
+    with pytest.raises(ValueError):
+        parse_thresholds(["NOPE=0.1"], names, 0.5)
+    with pytest.raises(ValueError):
+        parse_thresholds(["1.5"], names, 0.5)
+
+
+def test_predict_writes_fits_on_input_grid(cache, tmp_path):
+    from pathlib import Path
+
+    from starscreen.predict import main as predict_main
+    from starscreen.train import TrainConfig, train
+
+    out, m = cache
+    s = train(TrainConfig(cache=str(out), out=str(tmp_path / "runs"), holdout_rows=0.4, epochs=1, steps_per_epoch=2,
+                          batch_size=2, patch_size=32, base=8, depth=2, workers=0, device="cpu"))
+    i2d_dir = Path(m["epochs"][0]["i2d_path"]).parent
+    mask_dir = Path(m["epochs"][0]["mask_path"]).parent
+    pred_dir = tmp_path / "pred"
+    predict_main([s["run_dir"] + "/best.pt", str(i2d_dir), "--out", str(pred_dir), "--masks", str(mask_dir),
+                  "--device", "cpu", "--tta", "--threshold", "PSF_MASK=0.3"])
+
+    outputs = sorted(pred_dir.glob("*_predmask.fits"))
+    assert len(outputs) == 4
+    e = m["epochs"][0]
+    with fits.open(pred_dir / f"{e['key']}_predmask.fits") as h, fits.open(e["i2d_path"]) as src:
+        assert [x.name for x in h] == ["PRIMARY", *TARGET_MASKS, "VALID", *(f"PROB_{n}" for n in TARGET_MASKS)]
+        assert h["PSF_MASK"].data.shape == src["SCI"].data.shape
+        assert set(np.unique(h["PSF_MASK"].data)) <= {0, 1}
+        assert h["PSF_MASK"].header["CRVAL1"] == pytest.approx(src["SCI"].header["CRVAL1"])
+        assert h[0].header["NFLDEPO"] == 2 and h[0].header["THRESH1"] == 0.3
+        valid = h["VALID"].data.astype(bool)
+        assert np.isnan(h["PROB_PSF_MASK"].data[~valid]).all()
+        assert np.isfinite(h["PROB_PSF_MASK"].data[valid]).all()
+        assert (h["PSF_MASK"].data[~valid] == 0).all()
+        # LOWCOV from the hand-made mask file was applied
+        with fits.open(e["mask_path"]) as mf:
+            assert not (valid & mf["LOWCOV_MASK"].data.astype(bool)).any()
+
+    with pytest.raises(FileExistsError):
+        predict_main([s["run_dir"] + "/best.pt", str(i2d_dir), "--out", str(pred_dir), "--device", "cpu"])

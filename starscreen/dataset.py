@@ -1,0 +1,276 @@
+"""PyTorch datasets and leave-one-field-out splits over a prepared cache.
+
+Every sample is a tuple ``(x, y, valid)``:
+
+- ``x``     float32 (4, P, P): normalized image, field median, image - median,
+            valid flag. Invalid pixels are 0 in every channel.
+- ``y``     float32 (C, P, P): one binary channel per target mask (multi-label).
+- ``valid`` float32 (1, P, P): 1 where the loss should be computed.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .data import load_manifest
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Fold:
+    test_field: str
+    train_keys: list[str]
+    test_keys: list[str]
+
+
+def leave_one_field_out(cache_dir: str | Path) -> list[Fold]:
+    """One fold per field: train on every epoch of the other fields, test on all of its epochs.
+
+    Splitting by epoch instead would leak: epochs of one field share the same
+    stars and dust, so the test score would not reflect performance on a new field.
+    """
+    fields = load_manifest(cache_dir)["fields"]
+    if len(fields) < 2:
+        log.warning("Only %d field(s) in the cache; leave-one-field-out needs at least 2", len(fields))
+        return []
+    return [
+        Fold(f, [k for g, ks in fields.items() if g != f for k in ks], list(keys))
+        for f, keys in fields.items()
+    ]
+
+
+def make_input(image: np.ndarray, median: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Network input (4, H, W) from normalized image, field median and valid flag.
+
+    Shared by training and prediction so both see identical inputs.
+    Returns the input and the final valid mask (also requires finite values).
+    """
+    img = np.asarray(image, dtype=np.float32)
+    med = np.asarray(median, dtype=np.float32)
+    valid = np.asarray(valid, dtype=bool) & np.isfinite(img) & np.isfinite(med)
+    x = np.stack([img, med, img - med, valid.astype(np.float32)])
+    x[:3, ~valid] = 0.0
+    return x, valid
+
+
+class _CacheReader:
+    """Lazily memory-maps cache arrays. Opened per process, so it is safe with DataLoader workers."""
+
+    def __init__(self, cache_dir: str | Path, keys: list[str]):
+        self.cache_dir = Path(cache_dir)
+        manifest = load_manifest(cache_dir)
+        by_key = {e["key"]: e for e in manifest["epochs"]}
+        unknown = [k for k in keys if k not in by_key]
+        if unknown:
+            raise KeyError(f"Epochs not in cache: {unknown}")
+        self.records = [by_key[k] for k in keys]
+        self.target_masks = manifest["target_masks"]
+        self._open: dict[str, dict] = {}
+
+    def __getstate__(self):
+        return {**self.__dict__, "_open": {}}
+
+    def arrays(self, i: int) -> dict:
+        rec = self.records[i]
+        key = rec["key"]
+        if key not in self._open:
+            ep = self.cache_dir / "epochs" / key
+            pos = np.load(f"{ep}.pos.npz")
+            self._open[key] = {
+                "image": np.load(f"{ep}.image.npy", mmap_mode="r"),
+                "valid": np.load(f"{ep}.valid.npy", mmap_mode="r"),
+                "target": np.load(f"{ep}.target.npy", mmap_mode="r"),
+                "median": np.load(self.cache_dir / "fields" / f"{rec['field']}.median.npy", mmap_mode="r"),
+                "pos": [pos[n] for n in self.target_masks],
+            }
+        return self._open[key]
+
+    def sample(self, i: int, y0: int, x0: int, size: int):
+        a = self.arrays(i)
+        sl = (slice(y0, y0 + size), slice(x0, x0 + size))
+        x, valid = make_input(a["image"][sl], a["median"][sl], a["valid"][sl])
+        y = a["target"][(slice(None), *sl)].astype(np.float32)
+        return x, y, valid[None].astype(np.float32)
+
+
+def _start(center: int, size: int, lo: int, hi: int, rng: np.random.Generator) -> int:
+    """Patch origin in [lo, hi] placing ``center`` at a random spot in the patch's central 80%."""
+    offset = int(rng.integers(size // 10, size - size // 10))
+    return int(np.clip(center - offset, lo, hi))
+
+
+def _uniform_start(lo: int, hi: int, size: int, olo: int, ohi: int, rng: np.random.Generator) -> int:
+    """Uniform patch origin in [olo, ohi] whose centre lies in [lo, hi) where possible."""
+    a = int(np.clip(lo - size // 2, olo, ohi))
+    b = int(np.clip(hi - size // 2, olo, ohi))
+    return int(rng.integers(a, max(a, b) + 1))
+
+
+def row_band(h: int, size: int, row_range: tuple[float, float] | None) -> tuple[int, int]:
+    """Pixel rows [r0, r1) covered by ``row_range`` (fractions of the image height)."""
+    if row_range is None:
+        return 0, h
+    f0, f1 = row_range
+    if not 0 <= f0 < f1 <= 1:
+        raise ValueError(f"row_range must satisfy 0 <= start < stop <= 1, got {row_range}")
+    r0, r1 = round(f0 * h), round(f1 * h)
+    if r1 - r0 < size:
+        raise ValueError(f"row band {r0}:{r1} of a {h}-row image is narrower than patch_size={size}")
+    return r0, r1
+
+
+class PatchDataset(Dataset):
+    """Random training patches, oversampling the rare mask classes.
+
+    With probability ``pos_fraction`` a patch is centred near a positive pixel
+    of a uniformly chosen target channel (so OUTLIER_MASK, at ~0.02% of pixels,
+    is seen as often as PSF_MASK); otherwise it is placed uniformly inside the
+    valid footprint. Patches with less than ``min_valid`` valid pixels are redrawn.
+
+    ``row_range=(f0, f1)`` keeps every patch entirely inside that band of rows
+    (fractions of the image height). It allows a spatial train/validation split
+    when there are too few fields to hold one out.
+
+    Sampling is deterministic given ``seed``, the index and the epoch number:
+    call :meth:`set_epoch` before each training epoch to get fresh patches.
+    """
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        keys: list[str],
+        patch_size: int = 256,
+        length: int = 2000,
+        pos_fraction: float = 0.5,
+        min_valid: float = 0.3,
+        augment: bool = True,
+        seed: int = 0,
+        row_range: tuple[float, float] | None = None,
+    ):
+        self.reader = _CacheReader(cache_dir, keys)
+        self.patch_size = patch_size
+        self.length = length
+        self.pos_fraction = pos_fraction
+        self.min_valid = min_valid
+        self.augment = augment
+        self.seed = seed
+        self.epoch = 0
+        self.bands = []
+        for r in self.reader.records:
+            h, w = r["shape"]
+            if h < patch_size or w < patch_size:
+                raise ValueError(f"{r['key']} ({h}x{w}) is smaller than patch_size={patch_size}")
+            self.bands.append(row_band(h, patch_size, row_range))
+        self._pos: dict[int, list[np.ndarray]] = {}
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _positives(self, i: int) -> list[np.ndarray]:
+        """Positive coords per channel inside the row band, non-empty channels only."""
+        if i not in self._pos:
+            r0, r1 = self.bands[i]
+            pos = [p[(p[:, 0] >= r0) & (p[:, 0] < r1)] for p in self.reader.arrays(i)["pos"]]
+            self._pos[i] = [p for p in pos if len(p)]
+        return self._pos[i]
+
+    def _origin(self, i: int, rng: np.random.Generator) -> tuple[int, int]:
+        rec, P = self.reader.records[i], self.patch_size
+        h, w = rec["shape"]
+        r0, r1 = self.bands[i]
+        ylo, yhi = r0, r1 - P
+        if rng.random() < self.pos_fraction:
+            pos = self._positives(i)
+            if pos:
+                coords = pos[rng.integers(len(pos))]
+                cy, cx = coords[rng.integers(len(coords))]
+                return _start(cy, P, ylo, yhi, rng), _start(cx, P, 0, w - P, rng)
+        b0, b1, c0, c1 = rec["valid_bbox"]
+        return _uniform_start(b0, b1, P, ylo, yhi, rng), _uniform_start(c0, c1, P, 0, w - P, rng)
+
+    def __getitem__(self, index: int):
+        rng = np.random.default_rng([self.seed, self.epoch, index])
+        for _ in range(30):
+            i = int(rng.integers(len(self.reader.records)))
+            y0, x0 = self._origin(i, rng)
+            x, y, valid = self.reader.sample(i, y0, x0, self.patch_size)
+            if valid.mean() >= self.min_valid:
+                break
+        if self.augment:
+            k = int(rng.integers(4))
+            x, y, valid = (np.rot90(a, k, axes=(1, 2)) for a in (x, y, valid))
+            if rng.random() < 0.5:
+                x, y, valid = (a[:, :, ::-1] for a in (x, y, valid))
+        return tuple(torch.from_numpy(np.ascontiguousarray(a)) for a in (x, y, valid))
+
+
+class TileDataset(Dataset):
+    """Every tile of a regular grid over the given epochs: unbiased evaluation.
+
+    Unlike :class:`PatchDataset` it does not oversample masks, so metrics on it
+    reflect the real class balance. ``row_range`` works as in PatchDataset.
+    ``self.tiles[i]`` is ``(key, y0, x0)``.
+    """
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        keys: list[str],
+        patch_size: int = 256,
+        stride: int | None = None,
+        row_range: tuple[float, float] | None = None,
+    ):
+        self.reader = _CacheReader(cache_dir, keys)
+        self.patch_size = patch_size
+        stride = stride or patch_size
+        self.tiles: list[tuple[str, int, int]] = []
+        self._index: list[tuple[int, int, int]] = []
+        for i, rec in enumerate(self.reader.records):
+            h, w = rec["shape"]
+            r0, r1 = row_band(h, patch_size, row_range)
+            b0, b1, c0, c1 = rec["valid_bbox"]
+            y_start, y_stop = max(r0, b0), min(r1, b1)
+            if y_stop <= y_start:
+                continue
+            ys = sorted({min(y, r1 - patch_size) for y in range(y_start, y_stop, stride)})
+            xs = sorted({min(x, w - patch_size) for x in range(max(0, c0), max(c0 + 1, c1), stride)})
+            valid = self.reader.arrays(i)["valid"]
+            for y0 in ys:
+                for x0 in xs:
+                    if valid[y0 : y0 + patch_size, x0 : x0 + patch_size].any():
+                        self.tiles.append((rec["key"], y0, x0))
+                        self._index.append((i, y0, x0))
+        self.reader._open.clear()  # do not carry open memmaps into worker processes
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def __getitem__(self, index: int):
+        i, y0, x0 = self._index[index]
+        return tuple(torch.from_numpy(a) for a in self.reader.sample(i, y0, x0, self.patch_size))
+
+
+def pos_weight(cache_dir: str | Path, keys: list[str], cap: float = 50.0) -> torch.Tensor:
+    """Per-channel negative/positive ratio over ``keys``, capped, for BCE ``pos_weight``.
+
+    These are true pixel ratios; :class:`PatchDataset` oversamples positives,
+    so the effective imbalance seen in training is lower. Treat as an upper bound.
+    """
+    manifest = load_manifest(cache_dir)
+    recs = [e for e in manifest["epochs"] if e["key"] in set(keys)]
+    n_valid = sum(r["n_valid"] for r in recs)
+    ratios = []
+    for name in manifest["target_masks"]:
+        pos = sum(r["positives"][name] for r in recs)
+        ratios.append(min(cap, (n_valid - pos) / max(pos, 1)))
+    return torch.tensor(ratios, dtype=torch.float32)
